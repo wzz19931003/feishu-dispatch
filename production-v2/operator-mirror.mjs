@@ -21,9 +21,9 @@ const text = value => value == null ? '' : Array.isArray(value) ? value.map(text
 
 /** Outbound-only operator copies. Full sync requires a complete snapshot; syncRecord never infers absence. */
 export class OperatorMirror {
-  constructor({ config, db, client, readSource, resolveSource, assertLiveConfig = async () => {},
+  constructor({ config, db, client, readSource, assertLiveConfig = async () => {},
     verifyOperator = async () => true, now = Date.now, maxWrites = 40 } = {}) {
-    if (!config || !db?.prepare || !client?.api || typeof readSource !== 'function' || typeof resolveSource !== 'function' ||
+    if (!config || !db?.prepare || !client?.api || typeof readSource !== 'function' ||
       typeof assertLiveConfig !== 'function' || typeof verifyOperator !== 'function' || !Number.isSafeInteger(maxWrites) || maxWrites < 1 || maxWrites > 100) {
       fail('OPERATOR_ARGUMENTS_INVALID');
     }
@@ -31,7 +31,6 @@ export class OperatorMirror {
     this.db = db;
     this.client = client;
     this.readSource = readSource;
-    this.resolveSource = resolveSource;
     this.assertLiveConfig = assertLiveConfig;
     this.verifyOperator = verifyOperator;
     this.now = now;
@@ -132,8 +131,13 @@ export class OperatorMirror {
   }
   async auditResource(resource) {
     const target = this.target(resource);
-    if (!privateSharing(await this.client.getSharing(target.appToken))) fail('OPERATOR_SHARING_NOT_PRIVATE');
-    const members = await this.client.listMembers(target.appToken);
+    const [sharing, collaborators, schema] = await Promise.allSettled([
+      this.client.getSharing(target.appToken), this.client.listMembers(target.appToken), this.schema(target),
+    ]);
+    if (sharing.status === 'rejected') throw sharing.reason;
+    if (!privateSharing(sharing.value)) fail('OPERATOR_SHARING_NOT_PRIVATE');
+    if (collaborators.status === 'rejected') throw collaborators.reason;
+    const members = collaborators.value;
     if (!Array.isArray(members)) fail('OPERATOR_COLLABORATORS_INVALID');
     let person = 0, application = 0;
     for (const member of members) {
@@ -142,7 +146,8 @@ export class OperatorMirror {
       fail('OPERATOR_UNKNOWN_COLLABORATOR');
     }
     if (person !== 1 || application !== 1) fail('OPERATOR_COLLABORATORS_UNCONFIRMED');
-    return this.schema(target);
+    if (schema.status === 'rejected') throw schema.reason;
+    return schema.value;
   }
   async provisioningStep(resource, operator, operation, next, shouldStop, invoke, accept) {
     await this.guard(operator, shouldStop);
@@ -255,10 +260,9 @@ export class OperatorMirror {
   async authorizeCopy(resource, operator, id, fields, values, shouldStop) {
     await this.guard(operator, shouldStop);
     if (hash(await this.auditResource(resource)) !== hash(fields)) fail('OPERATOR_SCHEMA_CHANGED_BEFORE_WRITE');
-    const sourceSchema = await this.resolveSource();
+    // The bound source reader already resolves the stable field IDs before and after its record read.
     const current = await this.source(id);
     if (!current || current.operator !== resource.id || hash(this.values(current, fields)) !== hash(values)) fail('OPERATOR_SOURCE_CHANGED');
-    if (hash(await this.resolveSource()) !== hash(sourceSchema)) fail('OPERATOR_SOURCE_SCHEMA_CHANGED');
     await this.guard(operator, shouldStop);
   }
   async mutateCopy(row, state, operation, resumeState) {

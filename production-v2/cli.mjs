@@ -19,6 +19,7 @@ import { orderReadinessReport } from './order-feishu-audit.mjs';
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 export const MAX_SALES_DETAIL_DEFERRAL_MS = 30_000;
 const EVENT_FALLBACK_POLL_SECONDS = 30;
+export const RECENT_LEAD_CHECK_MS = 25_000;
 const MAX_FULL_SCAN_PREEMPTIONS = 3;
 const MAX_FULL_SCAN_DEFERRAL_MS = 60_000;
 export function readConfig(root = ROOT) {
@@ -47,7 +48,7 @@ export function nextScanTime({now=Date.now(),pollSeconds=600,hasError=false,next
 function safeStatus(engine) {
   const value = engine?.status?.() || {};
   const salesDetails = safeDetailStatus(value.salesDetails);
-  const attachmentSync = safeAttachmentStatus({ state: engine?.attachmentSetupState, ready: engine?.attachmentsReady,
+  const attachmentSync = safeAttachmentStatus({ ...value.attachments, state: engine?.attachmentSetupState, ready: engine?.attachmentsReady,
     errorCode: value.attachmentError || value.attachments?.lastIssue });
   const counts = Object.fromEntries(Object.entries(value.counts || {}).filter(([key, n]) => /^[A-Za-z0-9_-]{1,80}$/.test(key) && Number.isSafeInteger(n) && n >= 0));
   if (Number.isSafeInteger(value.reviews)) counts.review_open = value.reviews;
@@ -124,7 +125,7 @@ export async function createEngine(config, { root = ROOT, client = new WorkflowC
       };
       if (config.staffManagement.operatorViews?.enabled) {
         engine.operatorMirror = new Operator({ config, db: engine.db, client: admin, maxWrites: 12,
-          readSource: id => engine.readSource(id), resolveSource: () => engine.resolveSource(),
+          readSource: id => engine.readSource(id),
           assertLiveConfig: () => engine.refreshMembers({ persist: false }),
           verifyOperator: async operator => {
             const current = await staff.readCurrent(operator.recordId);
@@ -191,11 +192,14 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
   let engine, events, timer, watcher, eventStart, stopping = false, phase = 'starting', dirty = true, nextScan = Date.now(), retryEventsAt = 0, lastErrorCode = '', eventErrorCode = '', masterEventGeneration = 0, priorityEventGeneration = 0;
   let detailController = null, detailsAvailable = false, detailsPendingSince = null, nextDetailsAt = 0, lastIdleTask = 'attachments';
   let fullScanPreemptions = 0, lastFullScanAt = Date.now();
+  let recentTimer, recentRun, recentController, recentChecks = 0, recentDiscovered = 0, recentLastError = '';
   const wake = () => { dirty = true; detailController?.abort(); };
-  const stop = () => { stopping = true; detailController?.abort(); };
+  const stop = () => { stopping = true; detailController?.abort(); recentController?.abort(); };
   const shouldStop = () => { if (stopping) return true; try { if (stopRequested(lease)) stop(); } catch { stop(); } return stopping; };
   const snapshot = () => writeSnapshot(root, { kind: KIND, runnerVersion: 2, runnerRelease: WORKFLOW_RELEASE, ...lease.lock, checkedAt: new Date().toISOString(), phase,
-    connection: { ...(events?.status?.() || { state: 'polling' }), ...(eventErrorCode ? { lastErrorCode: eventErrorCode } : {}) }, ...safeStatus(engine), lastErrorCode,
+    connection: { ...(events?.status?.() || { state: 'polling' }), ...(eventErrorCode ? { lastErrorCode: eventErrorCode } : {}) },
+    ...safeStatus(engine), lastErrorCode, ...((engine?.config ?? config).fields?.leads?.leadDate
+      ? { recentLeadCheck: { checks: recentChecks, discovered: recentDiscovered, ...(recentLastError ? { lastErrorCode: recentLastError } : {}) } } : {}),
     nextScanAt: new Date(nextScan).toISOString(), enabled: true, notificationsEnabled: true });
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   try {
@@ -203,6 +207,25 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
     engine = await makeEngine(config, { root, client, enableAttachmentRuntime: true });
     if (!engine.status().initialized) fail('WORKFLOW_INITIALIZATION_REQUIRED');
     events = new Events(engine.config || config, { currentConfig: () => engine.config || config });
+    if ((engine.config ?? config).fields?.leads?.leadDate && typeof engine.discoverRecentLeads === 'function') {
+      recentTimer = setInterval(() => {
+        if (stopping || recentRun || shouldStop()) return;
+        const controller = new AbortController();
+        recentController = controller;
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
+        recentRun = Promise.resolve().then(() => engine.discoverRecentLeads(signal)).then(discovered => {
+          recentChecks++;
+          recentLastError = '';
+          if (!discovered || stopping) return;
+          recentDiscovered += discovered;
+          masterEventGeneration++;
+          priorityEventGeneration++;
+          wake();
+        }, error => {
+          if (!stopping) recentLastError = safeCode(error);
+        }).finally(() => { recentRun = null; recentController = null; });
+      }, RECENT_LEAD_CHECK_MS);
+    }
     const configStamp=()=>{const value=statSync(path.join(root,'config.workflow.local.json'));return `${value.mtimeMs}/${value.size}`;};
     let previousConfigStamp=configStamp();
     timer = setInterval(() => { try { snapshot(); } catch { stop(); } }, 5000);
@@ -304,8 +327,9 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
       if (!dirty && !shouldStop()) await new Promise(resolve => setTimeout(resolve, 1000));
     }
   } finally {
-    clearInterval(timer); clearInterval(watcher); process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-    try { try { await events?.stop(); } finally { await eventStart; } } finally { try { if (engine) { phase = 'stopped'; snapshot(); await engine.close(); } } finally { lease.release(); } }
+    stop(); clearInterval(timer); clearInterval(watcher); clearInterval(recentTimer);
+    process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+    try { try { await events?.stop(); } finally { await eventStart; await recentRun; } } finally { try { if (engine) { phase = 'stopped'; snapshot(); await engine.close(); } } finally { lease.release(); } }
   }
 }
 export async function main(args = process.argv.slice(2)) {

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, existsSync, readFileSync, writeFileSync, rmSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { assertActivation, run, parseArgs, nextScanTime, createEngine, inspect, MAX_SALES_DETAIL_DEFERRAL_MS } from './cli.mjs';
+import { assertActivation, run, parseArgs, nextScanTime, createEngine, inspect, MAX_SALES_DETAIL_DEFERRAL_MS, RECENT_LEAD_CHECK_MS } from './cli.mjs';
 import { workflowConfig } from './test-fixtures.mjs';
 import { WorkflowEvents } from './events.mjs';
 import { createBackup } from './backup.mjs';
@@ -202,13 +202,15 @@ test('detail and attachment status expose fixed diagnostics without raw record o
     const value = { detailPending: 1, detailAttemptsTotal: 3, detailLastAttemptAt: 1_760_000_000_000,
       detailLastErrorCode: 'SALES_DETAIL_TIMEOUT', recordId: 'recPrivateFixture', customerWechat: 'private-fixture-value', detailUnexpectedSecret: 123 };
     writeSnapshot(root, { kind: KIND, ...lease.lock, checkedAt: new Date().toISOString(), salesDetails: value,
-      attachmentSync: { state: 'enabled', ready: true, errorCode: 'ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED', fileToken: 'private-fixture-value' } });
+      attachmentSync: { state: 'enabled', ready: true, configuredTargets: 2, expiredProofs: 1, notYetValidProofs: -1,
+        errorCode: 'ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED', fileToken: 'private-fixture-value' } });
     assert.deepEqual(status(root).salesDetails, { detailPending: 1, detailAttemptsTotal: 3,
       detailLastAttemptAt: 1_760_000_000_000, detailLastErrorCode: 'SALES_DETAIL_TIMEOUT' });
     assert.equal(JSON.stringify(status(root)).includes('private-fixture-value'), false);
     assert.equal(safeDetailStatus({ detailPending: -1, detailLastErrorCode: 'unsafe error with private details' }), undefined);
     assert.equal(safeDetailStatus({}), undefined);
-    assert.deepEqual(status(root).attachmentSync, { state: 'enabled', ready: true, errorCode: 'ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED' });
+    assert.deepEqual(status(root).attachmentSync, { state: 'enabled', ready: true, configuredTargets: 2, expiredProofs: 1,
+      errorCode: 'ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED' });
     assert.deepEqual(safeAttachmentStatus({ state: 'blocked', ready: true, errorCode: 'unsafe private fixture' }), { state: 'blocked' });
   } finally { lease.release(); }
 });
@@ -292,6 +294,42 @@ test('a master event arriving in mirror work yields to targeted notices without 
   };
   await run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
   assert.deepEqual(calls, ['mirror entered', 'event persisted', 'mirror yielded', 'targeted notice', 'closed']);
+});
+
+test('connected runtime recovers a missed new-lead event without waiting for the regular scan', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-recent-probe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: started });
+  const config = { ...workflowConfig(), enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE' };
+  config.fields.leads.leadDate = { fieldId: 'fldRecentLeadDate123', types: [5] };
+  let discovered = false, handled, probes = 0, scans = 0, finished = false;
+  class QuietEvents {
+    status() { return { state: 'connected' }; }
+    async stop() {}
+  }
+  const engine = {
+    config, status: () => ({ initialized: true }),
+    async scan() { scans++; return { ok: true }; },
+    async discoverRecentLeads(signal) { assert.equal(signal.aborted, false); probes++; discovered = true; return 1; },
+    async processPendingEvents() {
+      if (!discovered) return;
+      handled = Date.now() - started;
+      const current = status(root);
+      assert.deepEqual(current.recentLeadCheck, { checks: 1, discovered: 1 });
+      requestStop(root);
+    },
+    async close() {},
+  };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 30 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.equal(probes, 1);
+  assert.equal(scans, 1);
+  assert(handled >= RECENT_LEAD_CHECK_MS && handled <= RECENT_LEAD_CHECK_MS + 1000);
 });
 
 for (const bound of ['three_preemptions', 'sixty_seconds']) test(`continuous master traffic preserves a full pass after ${bound}`, async t => {

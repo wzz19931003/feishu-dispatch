@@ -21,7 +21,12 @@ export function safeDetailStatus(value) {
 export function safeAttachmentStatus(value) {
   if (!['not_configured', 'disabled', 'blocked', 'enabled'].includes(value?.state)) return undefined;
   const result = { state: value.state };
-  if (value.state === 'enabled') result.ready = value.ready === true;
+  if (value.state === 'enabled') {
+    result.ready = value.ready === true;
+    for (const key of ['configuredTargets', 'expiredProofs', 'notYetValidProofs']) {
+      if (Number.isSafeInteger(value[key]) && value[key] >= 0) result[key] = value[key];
+    }
+  }
   if (typeof value.errorCode === 'string' && /^ATTACHMENT_[A-Z0-9_]{1,69}$/.test(value.errorCode)) result.errorCode = value.errorCode;
   return result;
 }
@@ -68,8 +73,13 @@ export function status(root = ROOT, { now = Date.now, alive = processState } = {
   const release=matching&&/^2\.\d+\.\d+$/.test(snapshot.runnerRelease||'')?{runnerRelease:snapshot.runnerRelease}:{};
   const detailStatus = matching ? safeDetailStatus(snapshot.salesDetails) : undefined;
   const attachmentStatus = matching ? safeAttachmentStatus(snapshot.attachmentSync) : undefined;
+  const recent = matching ? snapshot.recentLeadCheck : undefined;
+  const recentStatus = Number.isSafeInteger(recent?.checks) && recent.checks >= 0 && Number.isSafeInteger(recent.discovered) && recent.discovered >= 0
+    ? { checks: recent.checks, discovered: recent.discovered, ...(recent.lastErrorCode ? { lastErrorCode: safeCode({code:recent.lastErrorCode}) } : {}) }
+    : undefined;
   return { kind: KIND, processStatus, running: processStatus === 'alive' && fresh, statusFresh: fresh, heartbeatAgeSeconds: Number.isFinite(age) ? Math.max(0, Math.round(age / 1000)) : null, pid: lock?.pid || null,
     ...staffStatus,...release,...(detailStatus ? { salesDetails: detailStatus } : {}), ...(attachmentStatus ? { attachmentSync: attachmentStatus } : {}),
+    ...(recentStatus ? { recentLeadCheck: recentStatus } : {}),
     ...(matching ? { phase: snapshot.phase, connection: snapshot.connection, initialized: snapshot.initialized, counts: snapshot.counts, lastScan: snapshot.lastScan, lastErrorCode: snapshot.lastErrorCode, nextScanAt: snapshot.nextScanAt, enabled: snapshot.enabled, notificationsEnabled: snapshot.notificationsEnabled } : { phase: lock ? 'unknown' : 'stopped' }) };
 }
 export function requestStop(root = ROOT) {

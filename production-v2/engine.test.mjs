@@ -68,6 +68,50 @@ function masterStatusEvent(engine, id, edit) {
 }
 const statusTasks = engine => engine.all('v2_outbox').filter(task => task.kind === 'status');
 
+test('recent lead search recovers a new record without replaying prior, observed, or pending records', async t => {
+  let now = masterEditTime;
+  const config = configuration();
+  const date = { fieldId: 'fldIntakeDate123', types: [5] };
+  config.fields.leads.leadDate = date;
+  const old = lead('HistoricalOwner', { owner: 'ou_offlineSalesA', wxStatus: '未通过' });
+  const client = new Client([old]);
+  client.schema.push({ field_id: date.fieldId, field_name: '录入日期', type: 5 });
+  const { engine } = await fixture(t, { config, client, now: () => now });
+  now += 5000;
+  const recent = lead('NewNoEvent', { wxStatus: '未通过' });
+  const queued = lead('AlreadyQueued', { owner: 'ou_offlineSalesA' });
+  const beforeStart = lead('PriorUnseen', { owner: 'ou_offlineSalesA', wxStatus: '未通过' });
+  client.add(recent); client.add(queued); client.add(beforeStart);
+  const target = { appToken: config.appToken, tableId: config.tableIds.leads };
+  engine.acceptEvent(targetEvent(target, 'known-socket-event', queued.record_id, 'record_added'));
+  const rawApi = client.api.bind(client);
+  client.tablePath = tableId => `/open-apis/bitable/v1/apps/${config.appToken}/tables/${tableId}/records`;
+  client.api = async (url, options) => {
+    if (!url.endsWith('/search')) return rawApi(url, options);
+    assert.equal(url, `${client.tablePath(config.tableIds.leads)}/search`);
+    assert.deepEqual(options, { method: 'POST', query: { page_size: 50 },
+      body: { field_names: ['录入日期'], sort: [{ field_name: '录入日期', desc: true }], automatic_fields: true } });
+    return { items: [
+      { record_id: recent.record_id, created_time: now - 500 },
+      { record_id: queued.record_id, created_time: now - 2500 },
+      { record_id: old.record_id, created_time: now - 3000 },
+      { record_id: beforeStart.record_id, created_time: masterEditTime - 1 },
+      { record_id: 'recNoCreated', fields: { 录入日期: now } },
+    ] };
+  };
+  const controller = new AbortController();
+  assert.equal(await engine.discoverRecentLeads(controller.signal), 1);
+  assert.equal(await engine.discoverRecentLeads(controller.signal), 0);
+  assert.equal(engine.pendingEvents().length, 2);
+  assert.equal(statusTasks(engine).length, 0);
+  await engine.processPendingEvents();
+  assert.equal(engine.get('v2_snapshots', beforeStart.record_id), null);
+  assert.equal(client.sent.length, 2);
+  assert.equal(statusTasks(engine).length, 0);
+  controller.abort();
+  assert.equal(await engine.discoverRecentLeads(controller.signal), 0);
+});
+
 test('a Feishu SDK status event with select IDs and a seconds timestamp generates just one reminder', async t => {
   const { EventDispatcher } = await import('@larksuiteoapi/node-sdk');
   const { WorkflowEvents } = await import('./events.mjs');
@@ -1350,4 +1394,41 @@ test('a field-not-found or a non-record HTTP 404 is not treated as deletion', as
     assert.equal(engine.all('v2_outbox').some(task => task.state === 'cancelled' && task.errorCode === 'SOURCE_MISSING'), false);
     assert.equal(client.sent.length, 0);
   }
+});
+
+test('the full scan prioritizes a bounded batch of newly discovered operator copies before historical reconciliation', async t => {
+  const client = new Client([lead('historicOperator', { owner: 'ou_offlineSalesA' })]);
+  const { engine, mirror } = await fixture(t, { client });
+  const historicRetryId = 'offline-old-operator-retry';
+  engine.acceptEvent(targetEvent({ appToken: engine.config.appToken, tableId: engine.config.tableIds.leads }, historicRetryId, 'recLeadhistoricOperator'));
+  engine.put('v2_inbox', { ...engine.get('v2_inbox', historicRetryId), requiresOperatorReconciliation: true });
+  const newRecords = Array.from({ length: 5 }, (_, index) => lead(`withoutEvent${index}`));
+  for (const record of newRecords) client.add(record);
+  const calls = [];
+  const operator = { openId: 'ou_offlineOperatorA' };
+  engine.staff = { async refresh() { return { ok: true }; }, async verifyCandidate() { return true; }, operatorCandidates: () => [operator],
+    async recordOperatorViewUrls() { return {}; } };
+  engine.operatorMirror = {
+    async syncRecord(view, { operators }) {
+      assert.deepEqual(operators, [operator]);
+      assert.ok(view.owner);
+      calls.push(view.id);
+      return { synced: true };
+    },
+    async sync(views) {
+      assert.equal(views.length, 6);
+      calls.push('operator-history');
+      return {};
+    },
+  };
+  mirror.sync = async () => { calls.push('sales-history'); return {}; };
+  await engine.scan({ apply: false });
+  assert.deepEqual(calls, []);
+  assert.equal((await engine.scan({ apply: true })).ok, true);
+  assert.deepEqual(calls, [...newRecords.slice(0, 4).map(record => record.record_id), 'sales-history', 'operator-history']);
+  assert.equal(client.sent.length, 5);
+  await engine.scan({ apply: true });
+  assert.deepEqual(calls.slice(-2), ['sales-history', 'operator-history']);
+  assert.equal(calls.length, 8);
+  assert.equal(client.sent.length, 5);
 });

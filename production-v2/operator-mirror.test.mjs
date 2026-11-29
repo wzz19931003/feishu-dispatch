@@ -120,7 +120,7 @@ function fixture(t, extra = {}) {
     reads.push(id);
     await readHook?.(id);
     return sources.has(id) ? clone(sources.get(id)) : null;
-  }, resolveSource: async () => clone(config.fields.leads), ...extra });
+  }, ...extra });
   const mirror = make();
   const views = () => clone([...sources.values()]);
   t.after(() => db.close());
@@ -168,6 +168,27 @@ test('single-record sync never provisions missing or incomplete resources and ne
   assert.equal(f.client.calls.length, 0); assert.equal(f.mirror.all('copies').length, 0);
   await assert.rejects(f.mirror.syncRecord(view, { operators: [operatorA, operatorA] }), { code: 'OPERATOR_ROSTER_INVALID' });
   await assert.rejects(f.mirror.syncRecord({ ...view, id: '../wrong' }, { operators: [operatorA] }), { code: 'OPERATOR_SOURCE_SNAPSHOT_INVALID' });
+});
+
+test('operator resource verification overlaps independent reads and waits for all three results', async t => {
+  const f = fixture(t);
+  await f.mirror.sync([], { operators: [operatorA] });
+  const resource = f.mirror.resource(operatorA.openId);
+  const sharing = Promise.withResolvers(), collaborators = Promise.withResolvers(), schema = Promise.withResolvers();
+  const checks = [];
+  const getSharing = f.client.getSharing.bind(f.client), listMembers = f.client.listMembers.bind(f.client);
+  f.client.getSharing = async token => { checks.push('sharing'); await sharing.promise; return getSharing(token); };
+  f.client.listMembers = async token => { checks.push('collaborators'); await collaborators.promise; return listMembers(token); };
+  f.client.hook = async phase => { if (phase === 'GET:fields') { checks.push('schema'); await schema.promise; } };
+  let completed = false;
+  const verifying = f.mirror.auditResource(resource).finally(() => { completed = true; });
+  try {
+    assert.deepEqual(checks, ['sharing', 'collaborators', 'schema']);
+    sharing.resolve(); collaborators.resolve();
+    await Promise.resolve();
+    assert.equal(completed, false);
+  } finally { sharing.resolve(); collaborators.resolve(); schema.resolve(); await verifying; }
+  assert.ok((await verifying).wx.fieldId);
 });
 
 test('single-record transfer revokes only its old operator copy before creating the new one', async t => {

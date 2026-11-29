@@ -24,7 +24,11 @@ const require = (condition, code) => { if (!condition) throw problem(code); };
 
 async function readFresh(reader, value, code) {
   try { return await reader(value); }
-  catch { throw problem(code); }
+  catch (error) {
+    if (code === 'ATTACHMENT_ACL_UNCONFIRMED' && error?.code === 'ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED')
+      throw problem('ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED');
+    throw problem(code);
+  }
 }
 
 function pin(raw, includeRecord = true) {

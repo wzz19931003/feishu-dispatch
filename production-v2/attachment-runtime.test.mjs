@@ -140,6 +140,20 @@ test('staging keeps only the scan-time attachment hints and supports a preemptin
   assert.equal(plan.status().staged, false);
 });
 
+test('attachment status counts future and expired permission proofs without revealing table bindings', t => {
+  const { state, make } = fixture(t);
+  const runtime = make({ targetPins: [
+    { ...salesRoute, proof: { verifiedAt: 0, expiresAt: 1000 } },
+    { ...operatorRoute, proof: { verifiedAt: 1001, expiresAt: 2000 } },
+  ] });
+  assert.deepEqual(runtime.status(), { nextDueAt: 0, staged: false, counts: {},
+    configuredTargets: 2, expiredProofs: 1, notYetValidProofs: 1 });
+  state.time = 1001;
+  assert.equal(runtime.status().notYetValidProofs, 0);
+  state.time = 2000;
+  assert.equal(runtime.status().expiredProofs, 2);
+});
+
 test('private opt-in requires exact target proof and rejects ACL drift and stale attestation', () => {
   const target = { ...salesRoute, fieldId: 'fldOfflineTarget111' };
   const sharing = { externalAccessEntity: 'closed', linkShareEntity: 'closed', manageCollaboratorEntity: 'collaborator_full_access' };

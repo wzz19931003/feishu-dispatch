@@ -177,7 +177,7 @@ test('rejects bad mirror pins, ambiguous mirrors and stale resources before clou
 test('stops if effective ACL, group sharing, live staff or exact schemas cannot be proved', async t => {
   const { adapter, state, recordings } = fixture(t);
   state.effectiveAcl = false;
-  await assert.rejects(adapter.run('sales', salesId), { code: 'ATTACHMENT_ACL_UNCONFIRMED' });
+  await assert.rejects(adapter.run('sales', salesId), { code: 'ATTACHMENT_EFFECTIVE_ACL_UNVERIFIED' });
   state.effectiveAcl = true;
   state.unknownMember = true;
   await assert.rejects(adapter.run('sales', salesId), { code: 'ATTACHMENT_ACL_UNCONFIRMED' });

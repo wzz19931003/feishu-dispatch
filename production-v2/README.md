@@ -13,6 +13,8 @@
 
 截图同步默认关闭。启用时，在原项目目录放置 `config.attachments.local.json`，固定总表附件字段和每张获准个人表的 Base、数据表、字段及人员身份。每张表需要普通员工账号验收、独立文档访问范围核对和当时的权限指纹。授权变化、验证过期或表结构变化时暂停该表。详细配置请参考附件模块的验证接口。安装包不包含企业绑定。
 
-在正在运行的部署目录用 `node production-v2/cli.mjs --status` 只读查看 `attachmentSync`。`not_configured` 表示未设置，`disabled` 表示已关闭，`blocked` 表示配置未通过检查，`enabled` 表示已启用。启用时 `ready` 反映扫描是否已准备好附件任务，`errorCode` 可辅助排查最近一次处理。状态只显示结果与错误码。试点时，用实际收单销售账号确认能打开本人客资的原图，再用无权限账号核对不能打开该个人表。
+在正在运行的部署目录用 `node production-v2/cli.mjs --status` 只读查看 `attachmentSync`。`not_configured` 表示未设置，`disabled` 表示已关闭，`blocked` 表示配置未通过检查，`enabled` 表示已启用。启用时 `ready` 反映扫描是否已准备好附件任务，`configuredTargets` 是已配置的个人表数量，`expiredProofs` 和 `notYetValidProofs` 分别统计过期和未到生效时间的权限验收。状态只显示汇总与错误码。
+
+启用前请逐表核对独立访问范围，并让收单销售用本人账号确认能打开自己的个人表。再用一位未获该表权限的普通员工账号核对该表仍拒绝访问。确认这两项后，才为该表配置附件试点。试点用有截图的正常客资，确认该销售能从本人个人表打开同步来的原图。
 
 订单核验命令为 `node production-v2/cli.mjs --audit-orders`，使用本机的 `config.orders.local.json`。只输出汇总，保留儿童数，订单编号仅作显示。销售订单投影排除成本、毛利、返佣和返款。此命令不启动派单或修改订单。真实订单回写还需要能同时校验记录版本和当前成交销售的写入入口。

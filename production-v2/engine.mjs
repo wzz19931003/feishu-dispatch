@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { WorkflowClient } from './client.mjs';
 import { eventInteger, isStatusOptionId } from './events.mjs';
+import { boundedSalesDetailClient } from './sales-mirror.mjs';
 import { EXTRA_SOURCE_FIELDS, validateWorkflowConfig, resolveFields, recordView, encodePatch, chooseMember } from './field-map.mjs';
 
 export class WorkflowError extends Error {
@@ -163,6 +164,32 @@ export class WorkflowEngine {
   }
   pendingEvents() {
     return [...this.all('v2_inbox'), ...this.all('v2_sales_inbox')].filter(event => event.state === 'pending');
+  }
+  async discoverRecentLeads(signal) {
+    const { appToken, tableIds: { leads: tableId }, fields: { leads: fields } } = this.config;
+    if (this.closed || signal.aborted || !this.config.enabled || !this.meta('initialized') || !fields.leadDate) return 0;
+    const client = boundedSalesDetailClient(this.client, signal);
+    const resolved = await resolveFields(client, { appToken, tableId, fields });
+    const name = resolved.leadDate.name;
+    const response = await client.api(`${client.tablePath(tableId)}/search`, {
+      method: 'POST', query: { page_size: 50 },
+      body: { field_names: [name], sort: [{ field_name: name, desc: true }], automatic_fields: true },
+    });
+    if (signal.aborted || this.closed) return 0;
+    if (!Array.isArray(response?.items) || response.items.length > 50) fail('RECENT_LEAD_RESPONSE_INVALID');
+    const queued = new Set(this.all('v2_inbox').filter(event => event.state === 'pending').flatMap(event => event.recordIds));
+    const legacy = new Set(this.meta('legacy_known_ids') || []);
+    const now = this.now(), cutoff = Math.max(this.startedAt, now - 10 * 60_000);
+    let accepted = 0;
+    for (const record of response.items) {
+      const id = record?.record_id, created = eventInteger(record?.created_time);
+      if (typeof id !== 'string' || !/^rec[A-Za-z0-9]{5,100}$/.test(id) || created === null || created < cutoff || created > now + 5000 ||
+          legacy.has(id) || queued.has(id) || this.get('v2_snapshots', id)) continue;
+      // A read can recover a missing delivery of a new record event. It cannot attest
+      // to a status edit or mark any record absent from this bounded result as deleted.
+      if (this.acceptEvent({ id: `recent-lead:${id}`, appToken, tableId, recordIds: [id] })) accepted++;
+    }
+    return accepted;
   }
   acceptEvent(event) {
     if (this.closed) fail('ENGINE_CLOSED');
@@ -548,6 +575,16 @@ export class WorkflowEngine {
     const knownLegacy = new Set(this.meta('legacy_known_ids') || []);
     const eventRecordIds = new Set(this.all('v2_inbox').filter(event => event.state === 'pending').flatMap(event => event.recordIds));
     const orderedRecords = [...records.filter(record => eventRecordIds.has(record.record_id)), ...records.filter(record => !eventRecordIds.has(record.record_id))];
+    const operatorRetryIds = new Set(acknowledgedEvents.filter(event => !salesEvent(event) && event.requiresOperatorReconciliation)
+      .flatMap(event => event.recordIds));
+    const priorityOperatorLimit = 4;
+    const priorityOperatorRetries = [];
+    let operatorPriorityCount = 0, priorityOperatorWork = Promise.resolve();
+    const queuePriorityOperator = id => {
+      operatorPriorityCount++;
+      priorityOperatorWork = priorityOperatorWork.then(() => this.syncOperatorRecord(this.get('v2_snapshots', id), staffResult, shouldStop, errors))
+        .catch(error => { if (!stopped(shouldStop)) errors.push({ code: safeCode(error) }); });
+    };
     for (const record of orderedRecords) {
       if (stopped(shouldStop)) break;
       try {
@@ -564,12 +601,20 @@ export class WorkflowEngine {
         const old = this.get('v2_snapshots', view.id);
         this.observe(view, { baseline: !old && knownLegacy.has(view.id), statusEdit });
         await this.processRecord(view.id, shouldStop);
+        if (operatorPriorityCount < priorityOperatorLimit && staffResult.healthy === true && this.operatorMirror?.syncRecord && view.operator) {
+          // A discovered lead can publish to a ready operator table while sales delivery and
+          // the history scan proceed. Targeted sync retains its own ACL and source checks.
+          if (!old && !knownLegacy.has(view.id)) queuePriorityOperator(view.id);
+          else if (operatorRetryIds.has(view.id) && priorityOperatorRetries.length < priorityOperatorLimit) priorityOperatorRetries.push(view.id);
+        }
         await this.drain(shouldStop, task => task.recordId === view.id && task.state === 'pending' && task.attempts === 0, { contactFirst: true });
       } catch (error) {
         errors.push({ code: safeCode(error) });
         if (apply) this.review(record.record_id, safeCode(error));
       }
     }
+    for (const id of priorityOperatorRetries.slice(0, priorityOperatorLimit - operatorPriorityCount)) queuePriorityOperator(id);
+    await priorityOperatorWork;
     if (apply && !stopped(shouldStop)) {
       for (const snapshot of this.all('v2_snapshots')) if (!present.has(snapshot.id)) this.markMissing(snapshot.id);
       this.setMeta('mirror_rescan_needed', false);

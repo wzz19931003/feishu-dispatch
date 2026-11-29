@@ -93,6 +93,7 @@ export class AttachmentAfterCore {
   #busy = false;
   #observed = null;
   #routePins;
+  #proofWindows;
   #query;
 
   constructor({ db, adapter, source, targetPins, enabledRoles, verifyLiveConfig, now = Date.now,
@@ -109,6 +110,8 @@ export class AttachmentAfterCore {
     this.verifyLiveConfig = verifyLiveConfig;
     this.roles = Object.freeze(ROLES.filter(role => enabledRoles.includes(role)));
     this.#routePins = new Set(targetPins.map(pin => [pin.role, pin.appToken, pin.tableId, pin.personId].join('/')));
+    this.#proofWindows = targetPins.map(pin => pin.proof).filter(Boolean)
+      .map(proof => ({ verifiedAt: proof.verifiedAt, expiresAt: proof.expiresAt }));
     db.exec(`CREATE TABLE IF NOT EXISTS v2_attachment_schedule_state (
       key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS v2_attachment_schedule_history (
@@ -230,8 +233,12 @@ export class AttachmentAfterCore {
 
   status() {
     const issue = this.#query.last.get()?.issue;
+    const now = this.now();
     return { nextDueAt: this.#query.nextSlot.get().value, staged: this.#observed !== null,
       counts: Object.fromEntries(this.#query.counts.all().map(row => [row.outcome, row.count])),
+      ...(this.#proofWindows.length ? { configuredTargets: this.#proofWindows.length,
+        expiredProofs: this.#proofWindows.filter(proof => proof.expiresAt <= now).length,
+        notYetValidProofs: this.#proofWindows.filter(proof => proof.verifiedAt > now).length } : {}),
       ...(issue ? { lastIssue: operatorCode(issue) } : {}) };
   }
 }
