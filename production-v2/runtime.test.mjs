@@ -365,26 +365,158 @@ test('connected runtime recovers a missed new-lead event without waiting for the
   assert(handled >= RECENT_LEAD_CHECK_MS && handled <= RECENT_LEAD_CHECK_MS + 1000);
 });
 
-for (const bound of ['three_preemptions', 'sixty_seconds']) test(`continuous master traffic preserves a full pass after ${bound}`, async t => {
+for (const scenario of ['no_lead_date', 'blocked_lead_probe']) test(`recent sales feedback wakes targeted work with ${scenario}`, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-feedback-probe-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: started });
+  const config = { ...workflowConfig(), enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE' };
+  if (scenario === 'blocked_lead_probe') config.fields.leads.leadDate = { fieldId: 'fldRecentLeadDate123', types: [5] };
+  else delete config.fields.leads.leadDate;
+  let feedbackPending = false, handled, leadCalls = 0, leadAborted = false, finished = false;
+  class QuietEvents { status() { return { state: 'connected' }; } async stop() {} }
+  const engine = {
+    config, status: () => ({ initialized: true }),
+    async scan() { return { ok: true }; },
+    async discoverRecentLeads(signal) {
+      leadCalls++;
+      await new Promise(resolve => signal.addEventListener('abort', () => { leadAborted = true; resolve(); }, { once: true }));
+      return 0;
+    },
+    async discoverRecentFeedback(signal) {
+      assert.equal(signal.aborted, false);
+      feedbackPending = true;
+      return 1;
+    },
+    async processPendingEvents() {
+      if (!feedbackPending) return;
+      handled = Date.now() - started;
+      const snapshot = JSON.parse(readFileSync(path.join(root, 'data', 'production.status.json'), 'utf8'));
+      assert.deepEqual(snapshot.recentFeedbackCheck, { checks: 1, discovered: 1 });
+      assert.equal(snapshot.fullScanAttempt.result, 'completed');
+      requestStop(root);
+    },
+    async close() {},
+  };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 30 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert(handled >= RECENT_LEAD_CHECK_MS && handled <= RECENT_LEAD_CHECK_MS + 1000);
+  assert.equal(leadCalls, scenario === 'blocked_lead_probe' ? 1 : 0);
+  assert.equal(leadAborted, scenario === 'blocked_lead_probe');
+});
+
+for (const traffic of ['repeated', 'sixty_seconds']) test(`a full pass yields to ${traffic} master traffic and resumes when it settles`, async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-full-pass-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: Date.now() });
-  let eventHandler, scans = 0, complete = 0;
+  let eventHandler, scans = 0, complete = 0, queued = 0, processed = 0, finished = false;
+  const preemptions = traffic === 'repeated' ? 5 : 1;
   const config = { enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', appToken: 'OFFLINE-SOURCE', tableIds: { leads: 'OFFLINE-TABLE' } };
   class FakeEvents { status() { return { state: eventHandler ? 'connected' : 'idle' }; } async start(handler) { eventHandler = handler; } async stop() {} }
   const engine = {
-    config, status: () => ({ initialized: true }), async acceptEvent() { return true; },
+    config, status: () => ({ initialized: true }), async acceptEvent() { queued++; return true; },
+    nextTargetRetryAt() { return queued ? Date.now() : null; },
+    async processPendingEvents() { processed += queued; queued = 0; },
     async scan({ shouldStop }) {
       scans++;
-      if (bound === 'sixty_seconds' && scans === 1) t.mock.timers.tick(61_000);
-      await eventHandler({ id: `offline-master-${scans}`, appToken: config.appToken, tableId: config.tableIds.leads, recordIds: ['recOfflineChanging'] });
-      if (shouldStop()) return { ok: true, stopped: true };
+      if (traffic === 'sixty_seconds' && scans === 1) t.mock.timers.tick(61_000);
+      if (scans <= preemptions) {
+        await eventHandler({ id: `offline-master-${scans}`, appToken: config.appToken, tableId: config.tableIds.leads, recordIds: ['recOfflineChanging'] });
+        assert.equal(shouldStop(), true);
+        return { ok: true, stopped: true };
+      }
+      assert.equal(shouldStop(), false);
       complete++; requestStop(root); return { ok: true };
     }, async close() {},
   };
-  await run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
-  assert.equal(complete, 1); assert.equal(scans, bound === 'three_preemptions' ? 4 : 2);
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 30 && !finished; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(1000);
+  }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.equal(processed, preemptions);
+  assert.equal(complete, 1);
+  assert.equal(scans, preemptions + 1);
+});
+
+test('a durable timed retry interrupts full work and is processed without a new event', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-timed-retry-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now(), due = started + 3000;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: started });
+  let retryHandled = false, scans = 0, finished = false;
+  const order = [];
+  class QuietEvents { status() { return { state: 'connected' }; } async stop() {} }
+  const engine = {
+    status: () => ({ initialized: true }), nextTargetRetryAt() { return retryHandled ? null : due; },
+    async processPendingEvents() {
+      if (Date.now() < due || retryHandled) return;
+      retryHandled = true;
+      order.push('retry processed');
+    },
+    async scan({ shouldStop }) {
+      scans++;
+      if (scans === 1) {
+        assert.equal(shouldStop(), false);
+        t.mock.timers.tick(3000);
+        assert.equal(shouldStop(), true);
+        order.push('scan yielded');
+        return { ok: true, stopped: true };
+      }
+      assert.equal(shouldStop(), false);
+      order.push('scan resumed');
+      requestStop(root);
+      return { ok: true };
+    },
+    async close() {},
+  };
+  const config = { enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 600 };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 15 && !finished; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(1000);
+  }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.deepEqual(order, ['scan yielded', 'retry processed', 'scan resumed']);
+});
+
+test('urgent reconciliation bypasses the ordinary five-minute sweep interval', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-urgent-sweep-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now(), urgent = started + 35_000;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: started });
+  const scans = [];
+  let finished = false;
+  class QuietEvents { status() { return { state: 'connected' }; } async stop() {} }
+  const engine = {
+    status: () => ({ initialized: true }),
+    fullRetryTimes() { return { reconciliation: started + 5000, urgent: scans.length < 2 ? urgent : null }; },
+    async scan() {
+      scans.push(Date.now());
+      if (scans.length === 3) requestStop(root);
+      return { ok: true };
+    },
+    async close() {},
+  };
+  const config = { enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 600 };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i <= 340 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.deepEqual(scans, [started, urgent, urgent + 300_000]);
 });
 
 test('a personal event aborts attachment work and resumes core without the extra one-second sleep', async t => {

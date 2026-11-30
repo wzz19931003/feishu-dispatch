@@ -14,6 +14,9 @@ const FEEDBACK_FIELDS = new Set(['wxStatus', 'wx', 'needs', 'partySize']);
 const STATUS_WRITEBACK_UNCONFIRMED = 'MIRROR_STATUS_WRITEBACK_OUTCOME_UNKNOWN';
 export const SALES_DETAIL_BUDGET_MS = 12_000;
 const CREATE_DETAIL_BUDGET_MS = 6000;
+const RECENT_FEEDBACK_WINDOW_MS = 15 * 60_000;
+const RECENT_FEEDBACK_FIELD_TTL_MS = 30_000;
+const RECENT_FEEDBACK_BUDGET_MS = 4000;
 const SALES_DETAIL_LIMIT_CODES = new Set(['99991400', 'HTTP_429', 'RATE_LIMIT', 'SALES_DETAILS_RATE_LIMIT']);
 const equal = (a, b) => JSON.stringify(a ?? '') === JSON.stringify(b ?? '');
 const targetIdentity = target => JSON.stringify([target.appToken, target.tableId]);
@@ -46,6 +49,20 @@ async function detailReads(tasks, abortOnLimit) {
   const failed = results.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
   return results.map(result => result.value);
+}
+
+function feedbackDiscoveryResult(work, signal) {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true; signal.removeEventListener('abort', aborted); resolve(value);
+    };
+    const aborted = () => finish([]);
+    signal.addEventListener('abort', aborted, { once: true });
+    if (signal.aborted) aborted();
+    work.then(finish, () => finish([]));
+  });
 }
 
 async function records(client, target) {
@@ -84,6 +101,9 @@ export class SalesMirror {
     this.detailCursor = '';
     this.detailCooldownUntil = 0;
     this.deferredDetails = null;
+    this.feedbackProbeCursor = '';
+    this.feedbackProbeFields = new Map();
+    this.feedbackProbe = null;
     const feedback = config.mirrors?.feedbackFields || ['wxStatus'];
     if (!Array.isArray(feedback) || !feedback.includes('wxStatus') || feedback.some(key => !FEEDBACK_FIELDS.has(key)) || new Set(feedback).size !== feedback.length) fail('MIRROR_FEEDBACK_INVALID');
     this.feedback = [...feedback];
@@ -141,6 +161,75 @@ export class SalesMirror {
     const member = matches[0];
     if (member.target.appToken === this.config.appToken) fail('MIRROR_TARGET_IS_SOURCE');
     return member;
+  }
+  async discoverRecentFeedback(signal) {
+    if (this.busy || this.feedbackProbe || signal?.aborted || this.config.enabled !== true || this.config.mirrors?.enabled !== true || this.detailCooldownUntil > this.now()) return [];
+    const all = this.rows(), latest = new Map(), bindings = new Map(), now = this.now();
+    for (const row of all) {
+      if (row.state !== 'revoked') latest.set(row.sourceId, row.id);
+      if (row.targetRecordId && row.target) {
+        const key = JSON.stringify([row.target.appToken, row.target.tableId, row.targetRecordId]);
+        bindings.set(key, (bindings.get(key) || 0) + 1);
+      }
+    }
+    const trustedMember = row => {
+      if (row.state !== 'active' || row.feedbackBlocked || row.feedbackNextAttemptAt > this.now()
+        || row.sourceAppToken !== this.config.appToken || row.sourceTableId !== this.config.tableIds.leads
+        || !/^rec[A-Za-z0-9]{5,}$/.test(row.targetRecordId || '') || !Object.hasOwn(row.baseValues || {}, 'wxStatus')) return null;
+      const matches = this.config.members.filter(member => member.id === row.memberId && member.openId === row.owner && member.target);
+      if (matches.length !== 1 || fingerprint(matches[0].target) !== fingerprint(row.target)) return null;
+      const target = matches[0].target, spec = target.fields?.wxStatus;
+      if (!/^[A-Za-z0-9]{10,}$/.test(target.appToken || '') || !/^tbl[A-Za-z0-9]{5,}$/.test(target.tableId || '')
+        || target.appToken === this.config.appToken || target.appToken === this.config.staffManagement?.appToken
+        || !/^fld[A-Za-z0-9]{5,}$/.test(spec?.fieldId || '') || !Array.isArray(spec.types)) return null;
+      return matches[0];
+    };
+    const candidates = all.filter(row => {
+      const created = Date.parse(row.createdAt), age = now - created;
+      return Number.isFinite(created) && age >= 0 && age < RECENT_FEEDBACK_WINDOW_MS && latest.get(row.sourceId) === row.id && trustedMember(row)
+        && bindings.get(JSON.stringify([row.target.appToken, row.target.tableId, row.targetRecordId])) === 1;
+    }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    if (!candidates.length) return [];
+    const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(RECENT_FEEDBACK_BUDGET_MS)]) : AbortSignal.timeout(RECENT_FEEDBACK_BUDGET_MS);
+    const start = Math.max(0, candidates.findIndex(row => row.id > this.feedbackProbeCursor)), metadataFailures = new Set();
+    const work = (async () => {
+      const found = [];
+      for (let offset = 0; offset < Math.min(2, candidates.length) && !deadline.aborted && !this.busy; offset++) {
+        const row = candidates[(start + offset) % candidates.length];
+        this.feedbackProbeCursor = row.id;
+        try {
+          const member = trustedMember(row);
+          if (!member) continue;
+          const { target } = member, spec = target.fields.wxStatus;
+          const key = JSON.stringify([target.appToken, target.tableId, spec.fieldId, spec.types]);
+          if (metadataFailures.has(key)) continue;
+          const client = boundedSalesDetailClient(this.clientFactory(target.appToken), deadline);
+          let cached = this.feedbackProbeFields.get(key);
+          if (!cached || this.now() < cached.at || this.now() - cached.at >= RECENT_FEEDBACK_FIELD_TTL_MS) {
+            const data = await client.api(`/open-apis/bitable/v1/apps/${target.appToken}/tables/${target.tableId}/fields`, { method: 'GET', query: { page_size: 100 } });
+            if (deadline.aborted) break;
+            const matches = Array.isArray(data?.items) && data.has_more === false ? data.items.filter(field => field.field_id === spec.fieldId) : [];
+            if (matches.length !== 1 || ![1, 3].includes(matches[0].type) || !spec.types.includes(matches[0].type)
+              || typeof matches[0].field_name !== 'string' || !matches[0].field_name) { metadataFailures.add(key); continue; }
+            cached = { at: this.now(), field: { fieldId: spec.fieldId, name: matches[0].field_name, type: matches[0].type } };
+            if (this.feedbackProbeFields.size >= 8 && !this.feedbackProbeFields.has(key)) this.feedbackProbeFields.delete(this.feedbackProbeFields.keys().next().value);
+            this.feedbackProbeFields.set(key, cached);
+          }
+          const record = await this.targetRecord(row, client);
+          if (deadline.aborted) break;
+          const current = this.latest(row.sourceId);
+          if (!record || current?.id !== row.id || current.targetRecordId !== row.targetRecordId || !trustedMember(current)
+            || !equal(current.baseValues.wxStatus, row.baseValues.wxStatus)) continue;
+          // A cached field name is only a change-detector hint. Reconciliation resolves IDs again.
+          const status = recordView(record, { wxStatus: cached.field }).wxStatus;
+          if (!equal(status, current.baseValues.wxStatus)) found.push({ appToken: target.appToken, tableId: target.tableId, recordId: row.targetRecordId });
+        } catch { /* This optional probe cannot block or mutate ordinary reconciliation. */ }
+      }
+      return deadline.aborted ? [] : found;
+    })();
+    this.feedbackProbe = work;
+    void work.finally(() => { if (this.feedbackProbe === work) this.feedbackProbe = null; }).catch(() => {});
+    return feedbackDiscoveryResult(work, deadline);
   }
   values(view, resolved, member) {
     const result = {};

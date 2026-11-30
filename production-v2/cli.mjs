@@ -20,9 +20,9 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 export const MAX_SALES_DETAIL_DEFERRAL_MS = 30_000;
 const EVENT_FALLBACK_POLL_SECONDS = 30;
 export const RECENT_LEAD_CHECK_MS = 25_000;
-const MAX_FULL_SCAN_PREEMPTIONS = 3;
-const MAX_FULL_SCAN_DEFERRAL_MS = 60_000;
-const FULL_RECONCILIATION_INTERVAL_MS = 30_000;
+const FULL_RECONCILIATION_INTERVAL_MS = 300_000;
+const FULL_RETRY_INTERVAL_MS = 30_000;
+const FULL_RESUME_DELAY_MS = 1000;
 export function readConfig(root = ROOT) {
   const filename = path.join(root, 'config.workflow.local.json');
   if (!existsSync(filename)) fail('WORKFLOW_CONFIG_MISSING');
@@ -192,48 +192,64 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
   const lease = acquireLock(root); // Reuse v1's lock: v1 and v2 cannot run together on this host.
   let engine, events, timer, watcher, eventStart, stopping = false, phase = 'starting', dirty = true, nextScan = Date.now(), retryEventsAt = 0, lastErrorCode = '', eventErrorCode = '', masterEventGeneration = 0, priorityEventGeneration = 0;
   let detailController = null, detailsAvailable = false, detailsPendingSince = null, nextDetailsAt = 0, lastIdleTask = 'attachments';
-  let fullScanPreemptions = 0, firstFullDueAt = null, lastFullAttemptAt = null, nextTargetRunAt = 0, urgentRetryAt = 0;
+  let lastFullAttemptAt = null, fullResumeAt = 0, nextTargetRunAt = 0, urgentRetryAt = 0, fullScanAttempt = null;
   let rosterChanged = false, configChanged = false, targetedErrorCode = '';
-  let recentTimer, recentRun, recentController, recentChecks = 0, recentDiscovered = 0, recentLastError = '';
+  let recentTimer;
+  const recentLead = { method: 'discoverRecentLeads', checks: 0, discovered: 0, lastErrorCode: '' };
+  const recentFeedback = { method: 'discoverRecentFeedback', checks: 0, discovered: 0, lastErrorCode: '' };
+  const missedLead = { method: 'discoverMissedLeads', checks: 0, discovered: 0, lastErrorCode: '' };
+  const probes = [];
+  const probeStatus = ({ checks, discovered, lastErrorCode }) => ({ checks, discovered, ...(lastErrorCode ? { lastErrorCode } : {}) });
   const wake = () => { dirty = true; detailController?.abort(); };
-  const stop = () => { stopping = true; detailController?.abort(); recentController?.abort(); };
+  const stop = () => { stopping = true; detailController?.abort(); for (const probe of probes) probe.controller?.abort(); };
   const shouldStop = () => { if (stopping) return true; try { if (stopRequested(lease)) stop(); } catch { stop(); } return stopping; };
-  const targetReadyAt = () => Math.max(nextTargetRunAt, engine.nextTargetRetryAt?.() ?? Infinity);
-  const fullReadyAt = () => {
+  const targetDueAt = () => engine.nextTargetRetryAt?.() ?? Infinity;
+  const targetReadyAt = () => Math.max(nextTargetRunAt, targetDueAt());
+  const fullSchedule = () => {
     const { reconciliation, urgent } = engine.fullRetryTimes?.() ?? {};
-    const nextReconciliation = lastFullAttemptAt === null ? 0 : lastFullAttemptAt + FULL_RECONCILIATION_INTERVAL_MS;
-    return Math.min(nextScan, configChanged ? Date.now() : Infinity,
-      rosterChanged || Number.isSafeInteger(reconciliation) ? Math.max(nextReconciliation, rosterChanged ? 0 : reconciliation) : Infinity,
-      Math.max(urgentRetryAt, urgent ?? Infinity));
+    const last = lastFullAttemptAt ?? -Infinity;
+    const ordinary = Math.min(nextScan, configChanged ? Date.now() : Infinity,
+      rosterChanged ? last + FULL_RETRY_INTERVAL_MS : Infinity,
+      Number.isSafeInteger(reconciliation) ? Math.max(last + FULL_RECONCILIATION_INTERVAL_MS, reconciliation) : Infinity);
+    const urgentAt = Math.max(urgentRetryAt, urgent ?? Infinity);
+    return { dueAt: Math.min(Math.max(fullResumeAt, ordinary), urgentAt), urgentAt };
   };
   const snapshot = () => writeSnapshot(root, { kind: KIND, runnerVersion: 2, runnerRelease: WORKFLOW_RELEASE, ...lease.lock, checkedAt: new Date().toISOString(), phase,
     connection: { ...(events?.status?.() || { state: 'polling' }), ...(eventErrorCode ? { lastErrorCode: eventErrorCode } : {}) },
     ...safeStatus(engine), lastErrorCode: lastErrorCode || targetedErrorCode, ...((engine?.config ?? config).fields?.leads?.leadDate
-      ? { recentLeadCheck: { checks: recentChecks, discovered: recentDiscovered, ...(recentLastError ? { lastErrorCode: recentLastError } : {}) } } : {}),
-    nextScanAt: new Date(engine ? fullReadyAt() : nextScan).toISOString(), enabled: true, notificationsEnabled: true });
+      ? { recentLeadCheck: probeStatus(recentLead) } : {}),
+    ...(engine?.discoverRecentFeedback ? { recentFeedbackCheck: probeStatus(recentFeedback) } : {}),
+    ...(engine?.discoverMissedLeads ? { missedLeadCheck: probeStatus(missedLead) } : {}),
+    ...(fullScanAttempt ? { fullScanAttempt } : {}),
+    nextScanAt: new Date(engine ? fullSchedule().dueAt : nextScan).toISOString(), enabled: true, notificationsEnabled: true });
   process.once('SIGINT', stop); process.once('SIGTERM', stop);
   try {
     client ||= new WorkflowClient(config);
     engine = await makeEngine(config, { root, client, enableAttachmentRuntime: true });
     if (!engine.status().initialized) fail('WORKFLOW_INITIALIZATION_REQUIRED');
     events = new Events(engine.config || config, { currentConfig: () => engine.config || config });
-    if ((engine.config ?? config).fields?.leads?.leadDate && typeof engine.discoverRecentLeads === 'function') {
+    if ((engine.config ?? config).fields?.leads?.leadDate && typeof engine.discoverRecentLeads === 'function') probes.push(recentLead);
+    if (typeof engine.discoverRecentFeedback === 'function') probes.push(recentFeedback);
+    if (typeof engine.discoverMissedLeads === 'function') probes.push(missedLead);
+    if (probes.length) {
       recentTimer = setInterval(() => {
-        if (stopping || recentRun || shouldStop()) return;
-        const controller = new AbortController();
-        recentController = controller;
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
-        recentRun = Promise.resolve().then(() => engine.discoverRecentLeads(signal)).then(discovered => {
-          recentChecks++;
-          recentLastError = '';
-          if (!discovered || stopping) return;
-          recentDiscovered += discovered;
-          masterEventGeneration++;
-          priorityEventGeneration++;
-          wake();
-        }, error => {
-          if (!stopping) recentLastError = safeCode(error);
-        }).finally(() => { recentRun = null; recentController = null; });
+        if (shouldStop()) return;
+        for (const probe of probes) {
+          if (probe.run) continue;
+          probe.controller = new AbortController();
+          const signal = AbortSignal.any([probe.controller.signal, AbortSignal.timeout(8000)]);
+          probe.run = Promise.resolve().then(() => engine[probe.method](signal)).then(discovered => {
+            probe.checks++;
+            probe.lastErrorCode = '';
+            if (!Number.isSafeInteger(discovered) || discovered <= 0 || stopping) return;
+            probe.discovered += discovered;
+            if (probe === recentLead) masterEventGeneration++;
+            if (probe !== missedLead) priorityEventGeneration++;
+            wake();
+          }, error => {
+            if (!stopping) probe.lastErrorCode = safeCode(error);
+          }).finally(() => { probe.run = null; probe.controller = null; });
+        }
       }, RECENT_LEAD_CHECK_MS);
     }
     const configStamp=()=>{const value=statSync(path.join(root,'config.workflow.local.json'));return `${value.mtimeMs}/${value.size}`;};
@@ -268,7 +284,6 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
         })().catch(error => { eventErrorCode = safeCode(error); }).finally(() => { eventStart = null; });
       }
       if (shouldStop()) break;
-      const beforeQuick = priorityEventGeneration;
       if (dirty || Date.now() >= targetReadyAt()) {
         dirty = false; phase = 'processing_events'; snapshot();
         try {
@@ -283,23 +298,32 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
         phase = targetedErrorCode ? 'scan_error' : 'polling'; snapshot();
       }
       if (shouldStop()) break;
-      const dueFull = fullReadyAt();
-      if (Date.now() >= dueFull) {
-        firstFullDueAt ??= dueFull;
-        const fullRequired = fullScanPreemptions >= MAX_FULL_SCAN_PREEMPTIONS || Date.now() - firstFullDueAt >= MAX_FULL_SCAN_DEFERRAL_MS;
-        if (priorityEventGeneration !== beforeQuick && !fullRequired) { fullScanPreemptions++; continue; }
+      const { dueAt: dueFull, urgentAt } = fullSchedule();
+      const fullStartedAt = Date.now();
+      const targetDue = targetDueAt();
+      const inTargetBackoff = Boolean(targetedErrorCode) && nextTargetRunAt - fullStartedAt > FULL_RESUME_DELAY_MS;
+      if (!dirty && fullStartedAt >= dueFull && (urgentAt <= fullStartedAt || targetDue > fullStartedAt || inTargetBackoff)) {
+        fullScanAttempt = { startedAt: new Date(fullStartedAt).toISOString() };
         phase = 'scanning'; snapshot();
         rosterChanged = false; configChanged = false;
         try {
           const scanGeneration = priorityEventGeneration;
+          // Existing urgent reconciliation may proceed before an older retry. Any
+          // newly accepted event or retry becoming due still takes the next safe turn.
+          const nextTimedTarget = targetDue > fullStartedAt || inTargetBackoff ? Math.max(nextTargetRunAt, targetDue) : Infinity;
           const result = await engine.scan({ apply: true,
-            shouldStop: () => shouldStop() || !fullRequired && priorityEventGeneration !== scanGeneration, deferSalesDetails: true });
+            shouldStop: () => shouldStop() || priorityEventGeneration !== scanGeneration || Date.now() >= nextTimedTarget,
+            deferSalesDetails: true });
+          const endedAt = Date.now();
+          fullScanAttempt = { ...fullScanAttempt, endedAt: new Date(endedAt).toISOString(),
+            result: result?.stopped ? stopping ? 'stopped' : 'preempted' : result?.ok === false ? 'error' : 'completed' };
           if (result?.stopped && !shouldStop()) {
-            fullScanPreemptions++;
             nextScan = Math.min(nextScan, dueFull);
+            fullResumeAt = endedAt + FULL_RESUME_DELAY_MS;
+            if (urgentAt <= fullStartedAt) urgentRetryAt = fullResumeAt;
           } else {
-            fullScanPreemptions = 0; firstFullDueAt = null; lastFullAttemptAt = Date.now();
-            urgentRetryAt = result?.ok === false ? lastFullAttemptAt + FULL_RECONCILIATION_INTERVAL_MS : 0;
+            fullResumeAt = 0; lastFullAttemptAt = endedAt;
+            urgentRetryAt = result?.ok === false ? endedAt + FULL_RETRY_INTERVAL_MS : 0;
           }
           const detailState = engine.status();
           detailsAvailable = (detailState.salesDetailsReady ?? result?.salesDetailsReady) === true && typeof engine.syncDeferredSalesDetails === 'function';
@@ -315,8 +339,9 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
           if (!result?.stopped) nextScan = nextScanTime({pollSeconds,hasError:Boolean(lastErrorCode)&&!staffOnly,nextRetryAt:retry});
         } catch (error) {
           lastErrorCode = safeCode(error);
-          fullScanPreemptions = 0; firstFullDueAt = null; lastFullAttemptAt = Date.now();
-          urgentRetryAt = lastFullAttemptAt + FULL_RECONCILIATION_INTERVAL_MS;
+          fullResumeAt = 0; lastFullAttemptAt = Date.now();
+          fullScanAttempt = { ...fullScanAttempt, endedAt: new Date(lastFullAttemptAt).toISOString(), result: 'error' };
+          urgentRetryAt = lastFullAttemptAt + FULL_RETRY_INTERVAL_MS;
           detailsAvailable = engine.status().salesDetailsReady === true;
           const disconnected = config.events !== false && events.status().state !== 'connected';
           nextScan = Date.now() + (disconnected ? EVENT_FALLBACK_POLL_SECONDS * 1000 : 60000);
@@ -324,7 +349,7 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
         phase = lastErrorCode ? 'scan_error' : 'polling'; snapshot();
       }
       const now = Date.now();
-      const fullUntil = fullReadyAt();
+      const fullUntil = fullSchedule().dueAt;
       const idleUntil = Math.min(fullUntil, targetReadyAt());
       const attachmentDue = engine.attachmentDueAt?.();
       // Repeated compensation retries must eventually yield one bounded slice.
@@ -363,7 +388,7 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
   } finally {
     stop(); clearInterval(timer); clearInterval(watcher); clearInterval(recentTimer);
     process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-    try { try { await events?.stop(); } finally { await eventStart; await recentRun; } } finally { try { if (engine) { phase = 'stopped'; snapshot(); await engine.close(); } } finally { lease.release(); } }
+    try { try { await events?.stop(); } finally { await eventStart; await Promise.all(probes.map(probe => probe.run)); } } finally { try { if (engine) { phase = 'stopped'; snapshot(); await engine.close(); } } finally { lease.release(); } }
   }
 }
 export async function main(args = process.argv.slice(2)) {

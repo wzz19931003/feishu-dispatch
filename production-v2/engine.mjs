@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { WorkflowClient } from './client.mjs';
-import { eventInteger, isStatusOptionId } from './events.mjs';
+import { eventInteger } from './events.mjs';
 import { boundedSalesDetailClient } from './sales-mirror.mjs';
 import { EXTRA_SOURCE_FIELDS, validateWorkflowConfig, resolveFields, recordView, encodePatch, chooseMember } from './field-map.mjs';
 
@@ -18,6 +18,12 @@ const stopped = callback => { try { return Boolean(callback?.()); } catch { retu
 const pending = item => ['pending', 'waiting_details', 'waiting_member', 'waiting_operator', 'waiting_mirror'].includes(item.state);
 const EVENT_BATCH_SIZE = 10;
 const RECENT_LEAD_SCHEMA_TTL_MS = 5 * 60_000;
+const FRESH_EVENT_MS = 10 * 60_000;
+const SOURCE_APPEARANCE_GRACE_MS = 2 * 60_000;
+const HISTORY_CATCHUP_AFTER_MS = 15 * 60_000;
+const HISTORY_PAGE_INTERVAL_MS = 60_000;
+const WAITING_DETAILS_RECHECK_MS = 5 * 60_000;
+const WAITING_SALES_RECHECK_MS = 60_000;
 // Only an explicit missing record proves deletion. Missing fields/tables/access do not.
 const missingSource = error => ['SOURCE_NOT_FOUND', 'RECORD_NOT_FOUND', 'SOURCE_RECORD_NOT_FOUND', '1254043'].includes(String(error?.code || ''));
 const activeContact = view => view.addMethod === '客户主动加';
@@ -30,13 +36,11 @@ const MIRROR_MANUAL = new Set(['MIRROR_CREATE_REVIEW_REQUIRED', 'MIRROR_REVOKE_R
 const salesEventKey = (event, id) => digest([event.appToken, event.tableId, id]);
 const salesEvent = event => event.scope === 'sales';
 const eventTable = event => salesEvent(event) ? 'v2_sales_inbox' : 'v2_inbox';
-
-function statusName(value, field) {
-  if (!isStatusOptionId(value)) return value;
-  if (field?.type !== 3 || !Array.isArray(field.property?.options)) return null;
-  const options = field.property.options.filter(option => option?.id === value);
-  return options.length === 1 && typeof options[0].name === 'string' ? options[0].name.trim() : null;
-}
+const awaitingAssignment = snapshot => Boolean(snapshot && !snapshot.deleted && !snapshot.blocked &&
+  snapshot.autoEligible && !snapshot.view.owner && ['awaiting_details', 'awaiting_sales'].includes(snapshot.phase));
+const statusOriginError = task => task.kind === 'status' && !task.statusWritebackId
+  ? task.statusEditRevision ? 'MASTER_STATUS_REMINDER_DISABLED' : 'STATUS_ORIGIN_UNVERIFIED'
+  : '';
 
 async function listAll(client, tableId, shouldStop) {
   const rows = [], ids = new Set(), tokens = new Set(); let token;
@@ -62,7 +66,6 @@ export class WorkflowEngine {
     this.config = validateWorkflowConfig(config); this.client = client || new WorkflowClient(this.config);
     this.memberProvider = memberProvider; this.mirror = mirror || null; this.now = now; this.inFlight = null; this.closed = false;
     this.salesDetailsReady = false;
-    this.masterStatusCheckCounts = {};
     this.startedAt = this.now();
     this.configSignature = stableConfig(this.config);
     const filename = dbPath || this.config.dbPath;
@@ -94,7 +97,6 @@ export class WorkflowEngine {
     this.transaction(() => {
       this.setMeta('binding', binding);
       if (Object.keys(additions).length) this.setMeta('source_extension_pins', { ...pins, ...additions });
-      if (this.meta('master_edit_validation_started_at') === null) this.setMeta('master_edit_validation_started_at', this.startedAt);
     });
   }
   hasSalesWechat() { return Boolean(this.config.staffManagement?.fields?.salesWechat); }
@@ -132,33 +134,15 @@ export class WorkflowEngine {
     return fresh.members;
   }
   async resolveSource() { return resolveFields(this.client, { appToken: this.config.appToken, tableId: this.config.tableIds.leads, fields: this.config.fields.leads }); }
-  async readSourceWithStatusEdit(id, statusEdit) {
+  async readSource(id) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const resolved = await this.resolveSource();
-      const record = await this.client.readRecord(this.config.tableIds.leads, id, statusEdit ? { automaticFields: true } : undefined);
+      const record = await this.client.readRecord(this.config.tableIds.leads, id);
       if (digest(resolved) !== digest(await this.resolveSource())) continue;
-      const view = recordView(record, resolved);
-      if (!statusEdit) return { view };
-      const from = statusName(statusEdit.from, resolved.wxStatus), to = statusName(statusEdit.to, resolved.wxStatus);
-      const modifiedAt = eventInteger(record.last_modified_time);
-      const comparableTime = statusEdit.secondPrecision && modifiedAt !== null
-        ? Math.floor(modifiedAt / 1000) * 1000 : modifiedAt;
-      const editor = record.last_modified_by?.id ?? record.last_modified_by?.open_id;
-      // Verify that this field edit is still the record's current edit by its assigned sales member.
-      // Record snapshots alone cannot establish who changed the field.
-      let outcome = 'CONFIRMED';
-      if (from === null || to === null) outcome = 'SELECT_OPTION_UNKNOWN';
-      else if (from === to || !operatorNoticeStatuses.has(to)) outcome = 'STATUS_NOT_ELIGIBLE';
-      else if (view.id !== id || view.wxStatus !== to) outcome = 'CURRENT_STATUS_MISMATCH';
-      else if (view.owner !== statusEdit.actor || !this.config.members.some(member => member.openId === view.owner)) outcome = 'EDITOR_NOT_OWNER';
-      else if (editor !== statusEdit.actor) outcome = 'LAST_EDITOR_MISMATCH';
-      else if (comparableTime !== statusEdit.editedAt) outcome = 'LAST_EDIT_TIME_MISMATCH';
-      this.masterStatusCheckCounts[outcome] = (this.masterStatusCheckCounts[outcome] || 0) + 1;
-      return { view, statusEdit: outcome === 'CONFIRMED' ? { ...statusEdit, from, to } : undefined };
+      return recordView(record, resolved);
     }
     fail('SOURCE_SCHEMA_CHANGED_DURING_READ');
   }
-  async readSource(id) { return (await this.readSourceWithStatusEdit(id)).view; }
   async readSourceView(id) { return this.readSource(id); }
   isSalesEvent(event) {
     return typeof this.mirror?.feedbackForRecord === 'function' && this.config.members.some(member =>
@@ -206,6 +190,66 @@ export class WorkflowEngine {
     }
     return accepted;
   }
+  async discoverRecentFeedback(signal) {
+    if (this.closed || signal.aborted || typeof this.mirror?.discoverRecentFeedback !== 'function') return 0;
+    const hints = await this.mirror.discoverRecentFeedback(signal);
+    if (signal.aborted || this.closed) return 0;
+    const pendingKeys = new Set(this.all('v2_sales_inbox').filter(event => event.state === 'pending')
+      .flatMap(event => event.recordIds.filter(id => !event.processedRecordIds?.includes(id)).map(id => salesEventKey(event, id))));
+    let accepted = 0;
+    for (const { appToken, tableId, recordId } of hints) {
+      const target = { appToken, tableId };
+      const key = salesEventKey(target, recordId);
+      if (pendingKeys.has(key)) continue;
+      if (this.acceptEvent({ ...target, id: `recent-feedback:${key}:${this.now()}`, recordIds: [recordId] })) {
+        pendingKeys.add(key);
+        accepted++;
+      }
+    }
+    return accepted;
+  }
+  async discoverMissedLeads(signal) {
+    if (this.closed || signal.aborted) return 0;
+    const now = this.now(), initializedAt = Date.parse(this.meta('initialized')?.at);
+    const lastSweep = Date.parse(this.meta('last_scan')?.at ?? '') || initializedAt;
+    if (!Number.isFinite(initializedAt) || now - lastSweep < HISTORY_CATCHUP_AFTER_MS) {
+      this.historyPageToken = null;
+      return 0;
+    }
+    if (now < (this.nextHistoryPageAt ?? 0)) return 0;
+    this.nextHistoryPageAt = now + HISTORY_PAGE_INTERVAL_MS;
+    const { appToken, tableIds: { leads: tableId } } = this.config;
+    const client = boundedSalesDetailClient(this.client, signal);
+    const token = this.historyPageToken;
+    let page;
+    const { owner } = await resolveFields(client, { appToken, tableId, fields: { owner: this.config.fields.leads.owner } });
+    try {
+      page = await client.api(`/open-apis/bitable/v1/apps/${appToken}/tables/${tableId}/records`, {
+        method: 'GET', query: { page_size: 100, automatic_fields: true, ...(token ? { page_token: token } : {}) },
+      });
+    } catch (error) {
+      if (String(error?.code) === '1254006') this.historyPageToken = null;
+      throw error;
+    }
+    if (this.closed || signal.aborted) return 0;
+    if (!Array.isArray(page?.items) || page.items.length > 100 ||
+      page.has_more && (typeof page.page_token !== 'string' || !page.page_token || page.page_token === token)) {
+      this.historyPageToken = null;
+      fail('HISTORY_LEAD_PAGE_INVALID');
+    }
+    const queued = new Set(this.all('v2_inbox').filter(event => event.state === 'pending').flatMap(event => event.recordIds));
+    const legacy = new Set(this.meta('legacy_known_ids') || []);
+    let accepted = 0;
+    for (const record of page.items) {
+      const id = record?.record_id, created = eventInteger(record?.created_time);
+      if (typeof id !== 'string' || !/^rec[A-Za-z0-9]{5,100}$/.test(id) || created === null || created < initializedAt || created > now + 5000 ||
+        legacy.has(id) || queued.has(id) || this.get('v2_snapshots', id)) continue;
+      if (recordView(record, { owner }).owner) continue;
+      if (this.acceptEvent({ id: `history-lead:${id}`, appToken, tableId, recordIds: [id] })) accepted++;
+    }
+    this.historyPageToken = page.has_more ? page.page_token : null;
+    return accepted;
+  }
   acceptEvent(event) {
     if (this.closed) fail('ENGINE_CLOSED');
     const staff=this.config.staffManagement;
@@ -226,33 +270,14 @@ export class WorkflowEngine {
     const id = master ? event.id : salesEventKey(event, event.id);
     const table = master ? 'v2_inbox' : 'v2_sales_inbox';
     if (this.get(table, id)) return false;
-    // Already persisted work keeps its original proof. Newly received old events
-    // must not turn into retrospective reminders after a process restart/upgrade.
-    const statusEditSince = this.startedAt;
-    const statusEdits = master && Array.isArray(event.statusEdits) ? event.statusEdits.filter(edit =>
-      edit && recordIds.includes(edit.recordId) && /^ou_[A-Za-z0-9_-]{3,128}$/.test(edit.actor) &&
-      Number.isSafeInteger(edit.revision) && edit.revision > 0 && Number.isSafeInteger(edit.editedAt) && edit.editedAt >= statusEditSince &&
-      typeof edit.from === 'string' && edit.from.length <= 80 && edit.from !== edit.to &&
-      (operatorNoticeStatuses.has(edit.to) || isStatusOptionId(edit.to)))
-      .map(({ recordId, actor, revision, editedAt, from, to, secondPrecision }) => ({ recordId, actor, revision, editedAt, from, to,
-        ...(secondPrecision === true && editedAt % 1000 === 0 ? { secondPrecision: true } : {}) })) : [];
+    const createdIds = master && Array.isArray(event.actions) ? event.actions.filter(action => action?.action === 'record_added' && recordIds.includes(action.recordId))
+      .map(action => action.recordId) : [];
     this.transaction(() => {
       this.put(table, { id, recordIds, state: 'pending', receivedAt: this.stamp(),
-        ...(statusEdits.length ? { statusEdits } : {}),
+        ...(createdIds.length ? { createdRecordIds: [...new Set(createdIds)] } : {}),
         ...(master ? {} : { scope: 'sales', appToken: event.appToken, tableId: event.tableId }) });
     });
     return true;
-  }
-  pendingStatusEdits(events) {
-    const edits = new Map();
-    const since = this.meta('master_edit_validation_started_at');
-    for (const event of events) {
-      for (const edit of event.statusEdits ?? []) {
-        if (edit.editedAt < since || event.processedRecordIds?.includes(edit.recordId)) continue;
-        if (edit.revision > (edits.get(edit.recordId)?.revision ?? 0)) edits.set(edit.recordId, edit);
-      }
-    }
-    return edits;
   }
   staffEvents(){return this.config.staffManagement?.enabled?this.db.prepare('SELECT id,data FROM v2_staff_runtime_events').all().map(row=>JSON.parse(row.data)):[];}
   async refreshStaff({apply=false,shouldStop=()=>false}={}){
@@ -310,9 +335,7 @@ export class WorkflowEngine {
     return { ok: true, ...this.status() };
   }
   queue(kind, snapshot, extra = {}) {
-    const version = kind === 'owner' ? snapshot.ownerVersion : kind === 'status'
-      ? extra.statusEditRevision ? `master:${extra.statusEditRevision}` : snapshot.statusVersion
-      : snapshot.contactSignature;
+    const version = kind === 'owner' ? snapshot.ownerVersion : kind === 'status' ? snapshot.statusVersion : snapshot.contactSignature;
     const id = digest([snapshot.id, kind, version, kind === 'status' ? snapshot.operatorVersion : '']);
     if (!this.get('v2_outbox', id)) this.put('v2_outbox', { id, recordId: snapshot.id, kind, state: 'pending', owner: snapshot.view.owner, ownerVersion: snapshot.ownerVersion, statusVersion: snapshot.statusVersion,
       contactSignature: snapshot.contactSignature, attempts: 0, nextAttemptAt: 0, createdAt: this.stamp(), ...extra });
@@ -327,7 +350,7 @@ export class WorkflowEngine {
     const receipt = this.mirror?.statusWriteback?.(view.id);
     return receipt?.id && receipt.id !== previous?.statusWritebackId ? receipt : null;
   }
-  observe(view, { baseline = false, phase, statusEdit } = {}) {
+  observe(view, { baseline = false, phase } = {}) {
     return this.transaction(() => {
       const old = this.get('v2_snapshots', view.id), first = !old;
       const ownerChanged = !first && old.view.owner !== view.owner;
@@ -340,13 +363,6 @@ export class WorkflowEngine {
         .find(task => task.recordId === view.id && task.kind === 'status' && task.statusVersion === old.statusVersion && task.statusWritebackId && pending(task));
       const confirmedStatus = notifyStatus && statusChanged && receipt && receipt.owner === view.owner && old.view.owner === view.owner &&
         receipt.from === old.view.wxStatus && receipt.to === view.wxStatus;
-      const confirmedMasterEdit = !baseline && statusEdit &&
-        statusEdit.revision > (old?.statusEditRevision ?? 0);
-      // A personal-table writeback may already have queued this observed transition.
-      const priorStatus = confirmedMasterEdit && old && !statusChanged
-        ? this.get('v2_outbox', digest([view.id, 'status', old.statusVersion, old.operatorVersion])) : null;
-      const priorWritebackNotice = priorStatus?.statusWritebackId && priorStatus.statusFrom === statusEdit.from &&
-        statusEdit.editedAt <= Date.parse(priorStatus.createdAt);
       const contactOnAssignment = this.hasSalesWechat();
       const contactAwaitingOperator = contactOnAssignment && activeContact(view) && operatorChanged && !ownerChanged && this.all('v2_outbox')
         .some(task => task.recordId === view.id && task.kind === 'contact' && task.ownerVersion === old.ownerVersion && pending(task) && !task.delivery);
@@ -357,7 +373,6 @@ export class WorkflowEngine {
         operatorVersion: (old?.operatorVersion || 0) + (operatorChanged ? 1 : 0), wxVersion: (old?.wxVersion || 0) + (wxChanged ? 1 : 0),
         autoEligible: old?.autoEligible ?? !baseline, phase: phase || (view.owner ? 'assigned' : ready(view) ? 'awaiting_sales' : 'awaiting_details'), deleted: false };
       if (receipt) snapshot.statusWritebackId = receipt.id;
-      if (confirmedMasterEdit) snapshot.statusEditRevision = statusEdit.revision;
       if (ownerChanged) {
         this.cancel(view.id, task => ['owner', 'contact'].includes(task.kind), 'OWNER_CHANGED');
         delete snapshot.displayNextAttemptAt;
@@ -378,7 +393,6 @@ export class WorkflowEngine {
         if (confirmedStatus || pendingStatus) this.queue('status', snapshot, confirmedStatus
           ? { statusWritebackId: receipt.id, statusFrom: receipt.from }
           : { statusWritebackId: pendingStatus.statusWritebackId, statusFrom: pendingStatus.statusFrom });
-        else if (confirmedMasterEdit && !priorWritebackNotice) this.queue('status', snapshot, { statusEditRevision: statusEdit.revision });
         if (snapshot.contactSignature && (contactOnAssignment ? first || ownerChanged || addChanged || contactAwaitingOperator : first || old.contactSignature !== snapshot.contactSignature)) this.queue('contact', snapshot);
         if (detailsChanged || operatorChanged) for (const task of this.all('v2_outbox').filter(task => task.recordId === view.id && ['waiting_details', 'waiting_operator'].includes(task.state))) this.put('v2_outbox', { ...task, state: 'pending', nextAttemptAt: 0 });
       }
@@ -408,21 +422,23 @@ export class WorkflowEngine {
     const queued = this.pendingEvents()
       .sort((a, b) => String(a.receivedAt).localeCompare(String(b.receivedAt)) || a.id.localeCompare(b.id));
     const masterEvents = queued.filter(event => !salesEvent(event));
-    const statusEdits = this.pendingStatusEdits(masterEvents);
-    const eventIds = new Set(masterEvents.flatMap(event => event.recordIds
-      .filter(id => !(event.processedRecordIds || []).includes(id) && !(event.retryAtByRecord?.[id] > this.now()))));
+    const now = this.now();
+    const dueIds = event => event.recordIds.filter(id => !event.processedRecordIds?.includes(id) && !(event.retryAtByRecord?.[id] > now));
+    const eventIds = new Set(masterEvents.flatMap(dueIds));
+    const timely = event => !event.id.startsWith('history-lead:') && now - Date.parse(event.receivedAt) <= FRESH_EVENT_MS;
+    const recentMasterIds = new Set(masterEvents.filter(timely).reverse().flatMap(dueIds));
     const retryWork = includeRetries ? this.recordRetryTimes() : new Map();
-    const retryIds = [...retryWork].filter(([, at]) => at <= this.now()).sort((a, b) => a[1] - b[1]).map(([id]) => id);
-    // Keep capacity for older durable work even if fresh events keep arriving.
-    const recordIds = [...new Set([...retryIds.slice(0, 2), ...eventIds, ...retryIds])].slice(0, EVENT_BATCH_SIZE);
+    const retryIds = [...retryWork].filter(([, at]) => at <= now).sort((a, b) => a[1] - b[1]).map(([id]) => id);
+    // Reserve space for oldest events and persisted retries even during a burst.
+    const recordIds = [...new Set([...Array.from(recentMasterIds).slice(0, EVENT_BATCH_SIZE - 4),
+      ...Array.from(eventIds).slice(0, 2), ...retryIds.slice(0, 2), ...eventIds, ...retryIds])].slice(0, EVENT_BATCH_SIZE);
     const salesEvents = queued.filter(salesEvent);
     const salesRecords = new Map();
-    for (const event of salesEvents) {
-      for (const id of event.recordIds) {
-        if ((event.processedRecordIds || []).includes(id) || event.retryAtByRecord?.[id] > this.now()) continue;
-        salesRecords.set(salesEventKey(event, id), { event, id });
-        if (salesRecords.size === 4) break;
-      }
+    const salesCandidates = salesEvents.flatMap(event => dueIds(event).map(id => ({ event, id })));
+    const recentSales = salesCandidates.filter(({ event }) => timely(event)).reverse();
+    for (const { event, id } of [...recentSales.slice(0, 3), ...salesCandidates.slice(0, 1), ...recentSales, ...salesCandidates]) {
+      const key = salesEventKey(event, id);
+      if (!salesRecords.has(key)) salesRecords.set(key, { event, id });
       if (salesRecords.size === 4) break;
     }
     if ((!recordIds.length && !salesRecords.size) || stopped(shouldStop)) return { processed: 0, errors: [] };
@@ -431,39 +447,76 @@ export class WorkflowEngine {
     const knownLegacy = new Set(this.meta('legacy_known_ids') || []);
     const results = new Map(), errors = [...(staff.errors || [])];
     const operatorResults = new Map();
+    const processedMaster = new Map();
     let operatorWork = Promise.resolve();
+    const queueOperator = (key, sourceIds) => {
+      operatorWork = operatorWork.then(async () => {
+        let needsOperator = false;
+        for (const id of sourceIds) {
+          const latest = this.get('v2_snapshots', id);
+          const pending = latest ? await this.syncOperatorRecord(latest, staff, shouldStop, errors) : Boolean(this.operatorMirror);
+          needsOperator ||= pending;
+        }
+        operatorResults.set(key, { needsOperator });
+      }).catch(error => {
+        errors.push({ code: safeCode(error) });
+        operatorResults.set(key, { failed: true });
+      });
+    };
     for (const id of recordIds) {
       if (stopped(shouldStop)) break;
       try {
         const before = this.get('v2_snapshots', id);
-        if (eventIds.has(id)) {
+        const recheck = awaitingAssignment(before) && retryWork.get(id) <= now;
+        if (eventIds.has(id) || recheck) {
           try {
-            const { view, statusEdit } = await this.readSourceWithStatusEdit(id, statusEdits.get(id));
-            this.observe(view, { baseline: !before && knownLegacy.has(id), statusEdit });
-          } catch (error) { if (!missingSource(error)) throw error; this.markMissing(id); }
+            const view = await this.readSource(id);
+            this.observe(view, { baseline: !before && knownLegacy.has(id) });
+          } catch (error) {
+            if (!missingSource(error)) {
+              if (recheck) this.deferUnassigned(before);
+              throw error;
+            }
+            // A creation event may arrive before the record is visible to the read API.
+            if (!before && masterEvents.some(event => event.recordIds.includes(id) &&
+              now - Date.parse(event.receivedAt) < SOURCE_APPEARANCE_GRACE_MS)) throw error;
+            this.markMissing(id);
+          }
         }
         await this.processRecord(id, shouldStop);
-        // The operator mirror supports one operation at a time. Keep that lane serial,
-        // but let the next sales notification proceed while an operator copy is in progress.
         const changed = current => Boolean(current && (!before || before.deleted !== current.deleted || digest(before.view) !== digest(current.view)));
-        const queueOperator = () => {
-          operatorWork = operatorWork.then(async () => {
-            const latest = this.get('v2_snapshots', id);
-            return latest ? this.syncOperatorRecord(latest, staff, shouldStop, errors) : Boolean(this.operatorMirror);
-          }).then(needsOperator => operatorResults.set(id, { needsOperator }), error => {
-            errors.push({ code: safeCode(error) });
-            operatorResults.set(id, { failed: true });
-          });
-        };
         const beforeDrain = this.get('v2_snapshots', id);
         const queuedOperator = changed(beforeDrain) || eventIds.has(id) && (!before || masterEvents.some(event => event.requiresOperatorReconciliation && event.recordIds.includes(id)));
-        if (queuedOperator) queueOperator();
+        if (queuedOperator) queueOperator(id, [id]);
+        processedMaster.set(id, { before, changed, beforeDrain, queuedOperator });
+      } catch (error) { results.set(id, { failed: true }); errors.push({ code: safeCode(error) }); }
+    }
+    // Apply recent personal feedback before any slow send retry or operator mirror copy.
+    const salesResults = new Map();
+    for (const [key, { event, id }] of salesRecords) {
+      if (stopped(shouldStop) || stopped(shouldDeferSales)) break;
+      try {
+        if (!this.isSalesEvent(event)) { salesResults.set(key, { needsSales: true }); continue; }
+        const result = await this.mirror.feedbackForRecord({ appToken: event.appToken, tableId: event.tableId, targetRecordId: id, shouldStop });
+        if (stopped(shouldStop)) break;
+        const confirmed = await this.notifyConfirmedMirrorStatuses(result?.statusSources || [], shouldStop);
+        if (confirmed.size || result?.sourceWrites > 0) this.setMeta('mirror_rescan_needed', true);
+        if (confirmed.size) queueOperator(key, confirmed);
+        salesResults.set(key, { needsSales: result?.needsReconciliation === true });
+      } catch (error) {
+        if (stopped(shouldStop)) break;
+        salesResults.set(key, { failed: true }); errors.push({ code: safeCode(error) });
+      }
+    }
+    for (const [id, { before, changed, beforeDrain, queuedOperator }] of processedMaster) {
+      if (stopped(shouldStop)) break;
+      try {
         if (retryWork.has(id) || beforeDrain && !beforeDrain.deleted) await this.drain(shouldStop, task => task.recordId === id &&
           (includeRetries || task.state === 'pending' && task.attempts === 0), { contactFirst: true });
         if (stopped(shouldStop)) break;
         // Delivery also reads current ownership and can discover deletion independently of the event stream.
         const after = this.get('v2_snapshots', id);
-        if (!queuedOperator && changed(after)) queueOperator();
+        if (!queuedOperator && changed(after)) queueOperator(id, [id]);
         const owner = after?.deleted ? '' : after?.view?.owner;
         const lostOwner = Boolean(before?.view?.owner && !before.deleted && before.view.owner !== owner);
         const detailsChanged = Boolean(before && after && (before.view.leadDate !== after.view.leadDate || before.view.operator !== after.view.operator));
@@ -478,31 +531,13 @@ export class WorkflowEngine {
       } catch (error) { results.set(id, { failed: true }); errors.push({ code: safeCode(error) }); }
     }
     await operatorWork;
-    for (const [id, operatorResult] of operatorResults) if (results.has(id)) {
-      Object.assign(results.get(id), operatorResult);
-      if (!eventIds.has(id) && (operatorResult.needsOperator || operatorResult.failed)) this.setMeta('mirror_rescan_needed', true);
+    for (const [id, operatorResult] of operatorResults) {
+      const target = results.get(id) ?? salesResults.get(id);
+      if (!target) continue;
+      Object.assign(target, operatorResult);
+      if (results.has(id) && !eventIds.has(id) && (operatorResult.needsOperator || operatorResult.failed)) this.setMeta('mirror_rescan_needed', true);
     }
     this.settleRecordEvents(masterEvents, results);
-    const salesResults = new Map();
-    for (const [key, { event, id }] of salesRecords) {
-      if (stopped(shouldStop) || stopped(shouldDeferSales)) break;
-      try {
-        if (!this.isSalesEvent(event)) { salesResults.set(key, { needsSales: true }); continue; }
-        const result = await this.mirror.feedbackForRecord({ appToken: event.appToken, tableId: event.tableId, targetRecordId: id, shouldStop });
-        if (stopped(shouldStop)) break;
-        const confirmed = await this.notifyConfirmedMirrorStatuses(result?.statusSources || [], shouldStop);
-        if (confirmed.size || result?.sourceWrites > 0) this.setMeta('mirror_rescan_needed', true);
-        let needsOperator = false;
-        for (const sourceId of confirmed) {
-          needsOperator = await this.syncOperatorRecord(this.get('v2_snapshots', sourceId), staff, shouldStop, errors) || needsOperator;
-        }
-        if (stopped(shouldStop)) break;
-        salesResults.set(key, { needsSales: result?.needsReconciliation === true, needsOperator });
-      } catch (error) {
-        if (stopped(shouldStop)) break;
-        salesResults.set(key, { failed: true }); errors.push({ code: safeCode(error) });
-      }
-    }
     this.settleRecordEvents(salesEvents, salesResults);
     return { processed: [...results.values(), ...salesResults.values()].filter(result => !result.failed).length, errors, stopped: stopped(shouldStop) };
   }
@@ -602,7 +637,6 @@ export class WorkflowEngine {
     if (apply && !this.config.enabled) fail('WORKFLOW_DISABLED');
     if (apply) { this.attachmentsReady = false; if (!this.mirror?.hasPendingDetails) this.salesDetailsReady = false; }
     const acknowledgedEvents = apply ? this.pendingEvents() : [];
-    const statusEdits = this.pendingStatusEdits(acknowledgedEvents), failedStatusEdits = new Set();
     const acknowledgedStaffEvents=apply?this.staffEvents().filter(event=>event.state==='pending').map(event=>event.id):[];
     const interrupted = () => ({ ok: true, apply, scanned: 0, counts: {}, errors: [], plans: [], stopped: true,
       salesDetailsReady: apply && this.salesDetailsReady, needsRescan: Boolean(this.meta('mirror_rescan_needed')), nextRetryAt: this.nextRetryAt() });
@@ -633,18 +667,11 @@ export class WorkflowEngine {
     for (const record of orderedRecords) {
       if (stopped(shouldStop)) break;
       try {
-        let view = recordView(record, resolved), statusEdit;
-        if (statusEdits.has(view.id)) {
-          try { ({ view, statusEdit } = await this.readSourceWithStatusEdit(view.id, statusEdits.get(view.id))); }
-          catch (error) {
-            failedStatusEdits.add(view.id);
-            errors.push({ code: safeCode(error) });
-          }
-        }
+        const view = recordView(record, resolved);
         sourceViews.push(view); plans.push(this.preview(view));
         if (!apply) continue;
         const old = this.get('v2_snapshots', view.id);
-        this.observe(view, { baseline: !old && knownLegacy.has(view.id), statusEdit });
+        this.observe(view, { baseline: !old && knownLegacy.has(view.id) });
         await this.processRecord(view.id, shouldStop);
         if (operatorPriorityCount < priorityOperatorLimit && staffResult.healthy === true && this.operatorMirror?.syncRecord && view.operator) {
           // A discovered lead can publish to a ready operator table while sales delivery and
@@ -705,9 +732,11 @@ export class WorkflowEngine {
           const table = eventTable(accepted);
           const event = this.get(table, accepted.id);
           if (event?.state !== 'pending') continue;
+          if (!salesEvent(event) && this.now() - Date.parse(event.receivedAt) < SOURCE_APPEARANCE_GRACE_MS &&
+            event.recordIds.some(id => !present.has(id) && !this.get('v2_snapshots', id) &&
+              (event.createdRecordIds?.includes(id) || event.retryAtByRecord?.[id] > 0))) continue;
           const salesNeedsFull = salesEvent(event) || event.requiresReconciliation;
-          if (event.statusEdits?.some(edit => failedStatusEdits.has(edit.recordId)) ||
-            salesNeedsFull && !mirrorReconciled || event.requiresOperatorReconciliation && !operatorReconciled) {
+          if (salesNeedsFull && !mirrorReconciled || event.requiresOperatorReconciliation && !operatorReconciled) {
             this.put(table, { ...event, urgentReconciliation: false, reconciliationRetryAt: this.now() + 30_000 });
             continue;
           }
@@ -736,19 +765,23 @@ export class WorkflowEngine {
     const index = enabledPool(this.config).findIndex(candidate => candidate.id === member.id);
     return { actualSlot: intent ? intent.slot : index >= 0 ? index + 1 : null, actualSort: intent ? intent.order : member.order, salesName: intent ? intent.name : member.displayName };
   }
+  deferUnassigned(snapshot, phase = snapshot.phase) {
+    const delay = phase === 'awaiting_details' ? WAITING_DETAILS_RECHECK_MS : WAITING_SALES_RECHECK_MS;
+    this.put('v2_snapshots', { ...snapshot, phase, awaitingRetryAt: this.now() + delay });
+  }
   waitForSales(snapshot, intent, errorCode = '') {
     const canPickAgain = Boolean(this.config.staffManagement?.fields?.leaveStart) &&
       !snapshot.view.owner && intent.writeStarted === false;
-    const waiting = { ...snapshot, phase: 'awaiting_sales', ...(errorCode ? { errorCode } : {}) };
-    this.put('v2_snapshots', canPickAgain ? { ...waiting, intent: null } : waiting);
+    const waiting = { ...snapshot, ...(errorCode ? { errorCode } : {}) };
+    this.deferUnassigned(canPickAgain ? { ...waiting, intent: null } : waiting, 'awaiting_sales');
   }
   async processRecord(id, shouldStop) {
     let snapshot = this.get('v2_snapshots', id);
     if (!snapshot || snapshot.deleted || stopped(shouldStop)) return;
     if (!snapshot.view.owner && !snapshot.intent && snapshot.autoEligible && !snapshot.blocked) {
-      if (!ready(snapshot.view)) { this.put('v2_snapshots', { ...snapshot, phase: 'awaiting_details' }); return; }
+      if (!ready(snapshot.view)) { this.deferUnassigned(snapshot, 'awaiting_details'); return; }
       const member = chooseMember(this.config.members, this.meta('last_member_id'));
-      if (!member) { this.put('v2_snapshots', { ...snapshot, phase: 'awaiting_sales' }); return; }
+      if (!member) { this.deferUnassigned(snapshot, 'awaiting_sales'); return; }
       this.transaction(() => {
         snapshot = { ...snapshot, phase: 'assigning', intent: { owner: member.openId, memberId: member.id, slot: enabledPool(this.config).findIndex(item => item.id === member.id) + 1, order: member.order, name: member.displayName, createdAt: this.stamp(), attempts: 0, nextAttemptAt: 0, writeStarted: false } };
         this.put('v2_snapshots', snapshot); this.setMeta('last_member_id', member.id);
@@ -775,7 +808,7 @@ export class WorkflowEngine {
       const view = await this.readSource(id); snapshot = this.observe(view);
       if (stopped(shouldStop)) return;
       if (view.owner && view.owner !== intent.owner) return; // observe() preserves the manual choice.
-      if (!ready(view)) { this.put('v2_snapshots', { ...snapshot, phase: 'awaiting_details' }); return; }
+      if (!ready(view)) { this.deferUnassigned(snapshot, 'awaiting_details'); return; }
       await this.refreshMembers();
       let member = this.config.members.find(member => member.id === intent.memberId && member.openId === intent.owner);
       if (!member || !member.enabled && !view.owner) { this.waitForSales(snapshot, intent); return; }
@@ -783,7 +816,7 @@ export class WorkflowEngine {
       snapshot = this.observe(current);
       if (stopped(shouldStop)) return;
       if (current.owner && current.owner !== intent.owner) return;
-      if (!ready(current)) { this.put('v2_snapshots', { ...snapshot, phase: 'awaiting_details' }); return; }
+      if (!ready(current)) { this.deferUnassigned(snapshot, 'awaiting_details'); return; }
       await this.refreshMembers();
       member = this.config.members.find(member => member.id === intent.memberId && member.openId === intent.owner);
       if (!member || !member.enabled && !current.owner) { this.waitForSales(snapshot, intent); return; }
@@ -799,7 +832,7 @@ export class WorkflowEngine {
       }
       current = recordView(await this.client.readRecord(this.config.tableIds.leads, id), latestFields); snapshot = this.observe(current);
       if (current.owner && current.owner !== intent.owner) return;
-      if (!ready(current)) { this.put('v2_snapshots', { ...snapshot, phase: 'awaiting_details' }); return; }
+      if (!ready(current)) { this.deferUnassigned(snapshot, 'awaiting_details'); return; }
       await this.refreshMembers();
       member = this.config.members.find(member => member.id === intent.memberId && member.openId === intent.owner);
       if (!member || !member.enabled && !current.owner) { this.waitForSales(snapshot, intent); return; }
@@ -878,8 +911,14 @@ export class WorkflowEngine {
     return confirmed;
   }
   async drain(shouldStop, select = () => true, { contactFirst = false } = {}) {
+    if (stopped(shouldStop)) return;
+    const queued = this.all('v2_outbox').filter(pending);
+    const obsolete = queued.filter(task => statusOriginError(task));
+    if (obsolete.length) this.transaction(() => {
+      for (const task of obsolete) this.put('v2_outbox', { ...task, state: 'cancelled', errorCode: statusOriginError(task) });
+    });
     if (!this.config.notification.enabled) return;
-    const due = this.all('v2_outbox').filter(task => pending(task) && (!task.nextAttemptAt || task.nextAttemptAt <= this.now()) && select(task))
+    const due = queued.filter(task => !statusOriginError(task) && (!task.nextAttemptAt || task.nextAttemptAt <= this.now()) && select(task))
       .sort((a, b) => (contactFirst ? Number(b.kind === 'contact') - Number(a.kind === 'contact') : 0) ||
         String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
     const firstAttempts = due.filter(task => task.state === 'pending' && task.attempts === 0).slice(0, 10);
@@ -909,9 +948,7 @@ export class WorkflowEngine {
     if (!snapshot || snapshot.deleted) return false;
     if (task.kind === 'owner') return Boolean(snapshot.view.owner && snapshot.view.owner === task.owner && snapshot.ownerVersion === task.ownerVersion);
     if (task.kind === 'status') {
-      const verifiedEdit = task.statusEditRevision && task.statusEditRevision === snapshot.statusEditRevision &&
-        task.ownerVersion === snapshot.ownerVersion && task.owner === snapshot.view.owner;
-      return Boolean((task.statusWritebackId || verifiedEdit) && snapshot.statusVersion === task.statusVersion && operatorNoticeStatuses.has(snapshot.view.wxStatus));
+      return Boolean(task.statusWritebackId && snapshot.statusVersion === task.statusVersion && operatorNoticeStatuses.has(snapshot.view.wxStatus));
     }
     return Boolean(activeContact(snapshot.view) && snapshot.contactSignature && snapshot.contactSignature === task.contactSignature && snapshot.view.owner === task.owner);
   }
@@ -925,14 +962,18 @@ export class WorkflowEngine {
   async deliver(id, shouldStop) {
     let task = this.get('v2_outbox', id);
     if (!task || !pending(task) || stopped(shouldStop)) return;
+    const originError = statusOriginError(task);
+    if (originError) {
+      this.put('v2_outbox', { ...task, state: 'cancelled', errorCode: originError });
+      return;
+    }
     const validationStartedAt = this.now();
     let snapshot, view, member, mirrorConfirmedAt;
     try {
       view = await this.readSource(task.recordId); snapshot = this.observe(view); task = this.get('v2_outbox', id);
       if (!task || !pending(task)) return;
       if (!this.taskCurrent(task, snapshot)) {
-        const reason = task.kind === 'status' && !task.statusWritebackId && !task.statusEditRevision ? 'STATUS_ORIGIN_UNVERIFIED' : 'EVENT_SUPERSEDED';
-        this.put('v2_outbox', { ...task, state: 'cancelled', errorCode: reason });
+        this.put('v2_outbox', { ...task, state: 'cancelled', errorCode: 'EVENT_SUPERSEDED' });
         return;
       }
       await this.refreshMembers();
@@ -999,6 +1040,7 @@ export class WorkflowEngine {
     const add = (id, at) => due.set(id, Math.min(due.get(id) ?? Infinity, at || this.now()));
     for (const snapshot of this.all('v2_snapshots')) {
       if (snapshot.deleted) continue;
+      if (awaitingAssignment(snapshot)) add(snapshot.id, Math.max(snapshot.awaitingRetryAt || 0, snapshot.intent?.nextAttemptAt || 0));
       if (snapshot.intent && !snapshot.blocked && ready(snapshot.view) && ['assigning', 'assigned'].includes(snapshot.phase)) add(snapshot.id, snapshot.intent.nextAttemptAt);
       if (!snapshot.intent && snapshot.displayPending && snapshot.displayNextAttemptAt > 0 && this.config.members.some(member => member.openId === snapshot.view.owner)) add(snapshot.id, snapshot.displayNextAttemptAt);
     }
@@ -1045,7 +1087,7 @@ export class WorkflowEngine {
       staffEventsPending:this.staffEvents().filter(event=>event.state==='pending').length,
       nextRetryAt: this.nextRetryAt(), lastScan: this.meta('last_scan'), mirror: { ...this.meta('mirror_status'), ...this.meta('sales_detail_status') },
       salesDetailsReady: this.salesDetailsReady && !this.staffFailure, salesDetails: this.meta('sales_detail_status') || {},
-      operatorMirror: this.meta('operator_mirror_status') || {}, masterStatusCheckCounts: { ...this.masterStatusCheckCounts },
+      operatorMirror: this.meta('operator_mirror_status') || {},
       ...(this.staff?{staff:this.staff.status()}:{} ),
       ...(this.attachments ? { attachments: this.attachments.status() } : {}),
       ...(this.attachmentError ? { attachmentError: this.attachmentError } : {}) };

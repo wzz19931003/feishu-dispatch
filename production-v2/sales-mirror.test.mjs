@@ -98,6 +98,158 @@ function fixture({ feedbackFields = ['wxStatus'], filename = ':memory:', detailC
 const owner = (f, value) => { f.source.records.get('recSource1').fields.Owner = value ? [{ id: value }] : []; };
 const createCount = f => f.log.filter(entry => entry.op === 'create').length;
 
+async function recentCopies(f, count, tick) {
+  const source = clone(f.source.records.get('recSource1'));
+  const rows = [];
+  for (let index = 0; index < count; index++) {
+    const id = `recRecentFeedback${index}123`;
+    f.source.records.set(id, { ...clone(source), record_id: id });
+    await f.mirror.ensure({ id });
+    rows.push(f.mirror.put({ ...f.mirror.latest(id), createdAt: new Date(tick).toISOString() }));
+  }
+  return rows;
+}
+const databaseChanges = f => f.db.prepare('SELECT total_changes() AS n').get().n;
+
+test('recent personal feedback discovery is read-only and returns only a changed trusted child reference', async () => {
+  const tick = Date.now(), f = fixture({ now: () => tick });
+  try {
+    const [row] = await recentCopies(f, 1, tick);
+    const beforeRows = clone(f.mirror.rows()), changes = databaseChanges(f), writes = f.log.length, sourceReads = f.source.metrics.read;
+    assert.deepEqual(await f.mirror.discoverRecentFeedback(), []);
+    f.salesA.records.get(row.targetRecordId).fields['Wechat status'] = '未通过';
+    assert.deepEqual(await f.mirror.discoverRecentFeedback(), [{ appToken: row.target.appToken, tableId: row.target.tableId, recordId: row.targetRecordId }]);
+    assert.equal(databaseChanges(f), changes); assert.deepEqual(f.mirror.rows(), beforeRows); assert.equal(f.log.length, writes);
+    assert.equal(f.source.metrics.read, sourceReads); assert.equal(f.salesA.metrics.list, 0);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM v2_mirror_reviews').get().n, 0);
+  } finally { f.close(); }
+});
+
+test('recent feedback discovery reads at most two exact records and rotates through all candidates', async () => {
+  const tick = Date.now(), f = fixture({ now: () => tick });
+  try {
+    const rows = await recentCopies(f, 5, tick), seen = new Set();
+    for (const row of rows) f.salesA.records.get(row.targetRecordId).fields['Wechat status'] = '号码错误';
+    let recordReads = f.salesA.metrics.read, schemaReads = f.salesA.metrics.schema;
+    const beforeChanges = databaseChanges(f);
+    for (let pass = 0; pass < 3; pass++) {
+      const hints = await f.mirror.discoverRecentFeedback();
+      assert.equal(hints.length, 2); assert.equal(f.salesA.metrics.read - recordReads, 2);
+      for (const hint of hints) seen.add(hint.recordId);
+      recordReads = f.salesA.metrics.read;
+    }
+    assert.equal(seen.size, 5); assert.equal(f.salesA.metrics.schema - schemaReads, 1);
+    assert.equal(databaseChanges(f), beforeChanges); assert.equal(f.salesA.metrics.list, 0);
+  } finally { f.close(); }
+});
+
+test('recent discovery excludes old, future, revoked, ambiguous and rebound mirrors without probing them', async () => {
+  for (const kind of ['old', 'future', 'revoked', 'newer_mapping', 'member_removed', 'target_rebound', 'ambiguous', 'no_baseline']) {
+    const tick = Date.now(), f = fixture({ now: () => tick });
+    try {
+      const [row] = await recentCopies(f, 1, tick);
+      if (kind === 'old') f.mirror.put({ ...row, createdAt: new Date(tick - 15 * 60_000).toISOString() });
+      if (kind === 'future') f.mirror.put({ ...row, createdAt: new Date(tick + 1).toISOString() });
+      if (kind === 'revoked') f.mirror.put({ ...row, state: 'revoked' });
+      if (kind === 'newer_mapping') f.mirror.put({ ...row, id: `${row.id}new`, version: row.version + 1, state: 'create_review' });
+      if (kind === 'member_removed') f.config.members = f.config.members.filter(member => member.id !== row.memberId);
+      if (kind === 'target_rebound') f.config.members[0].target.fields.wxStatus.fieldId = 'fldReboundStatus123';
+      if (kind === 'ambiguous') f.mirror.put({ ...row, id: `${row.id}other`, sourceId: 'recDifferentSource123' });
+      if (kind === 'no_baseline') f.mirror.put({ ...row, baseValues: {} });
+      const reads = f.salesA.metrics.read, metadata = f.salesA.metrics.schema, changes = databaseChanges(f);
+      assert.deepEqual(await f.mirror.discoverRecentFeedback(), [], kind);
+      assert.equal(f.salesA.metrics.read, reads, kind); assert.equal(f.salesA.metrics.schema, metadata, kind);
+      assert.equal(databaseChanges(f), changes, kind);
+    } finally { f.close(); }
+  }
+});
+
+test('recent feedback metadata is only a short-lived hint and never changes actual reconciliation schemas', async () => {
+  let tick = Date.now(); const f = fixture({ now: () => tick });
+  try {
+    const [row] = await recentCopies(f, 1, tick);
+    const oldSchemaReads = f.salesA.metrics.schema;
+    await f.mirror.discoverRecentFeedback(); await f.mirror.discoverRecentFeedback();
+    assert.equal(f.salesA.metrics.schema - oldSchemaReads, 1);
+    const field = f.salesA.schema.find(field => field.key === 'wxStatus'); field.field_name = 'Renamed status';
+    const record = f.salesA.records.get(row.targetRecordId); delete record.fields['Wechat status']; record.fields['Renamed status'] = '未通过';
+    tick += 30_000;
+    const changes = databaseChanges(f);
+    assert.deepEqual(await f.mirror.discoverRecentFeedback(), [{ appToken: row.target.appToken, tableId: row.target.tableId, recordId: row.targetRecordId }]);
+    assert.equal(f.salesA.metrics.schema - oldSchemaReads, 2); assert.equal(databaseChanges(f), changes);
+    await f.mirror.feedbackForRecord({ appToken: row.target.appToken, tableId: row.target.tableId, targetRecordId: row.targetRecordId });
+    assert.equal(f.source.records.get(row.sourceId).fields['Wechat status'], '未通过');
+    assert.equal(f.salesA.schema.find(field => field.key === 'wxStatus').field_name, 'Renamed status');
+  } finally { f.close(); }
+});
+
+test('discovery rechecks a mapping and baseline after its exact read and never admits unknown child rows', async () => {
+  for (const kind of ['revoked', 'baseline_changed', 'wrong_response', 'missing', 'unknown']) {
+    const tick = Date.now(), f = fixture({ now: () => tick });
+    try {
+      const [row] = await recentCopies(f, 1, tick), record = f.salesA.records.get(row.targetRecordId);
+      record.fields['Wechat status'] = '未通过';
+      if (kind === 'unknown') {
+        record.fields['Wechat status'] = row.baseValues.wxStatus;
+        f.salesA.records.set('recUnknownPersonal123', { record_id: 'recUnknownPersonal123', fields: { 'Wechat status': '未通过' } });
+      }
+      if (kind === 'missing') f.salesA.records.delete(row.targetRecordId);
+      if (kind === 'wrong_response') f.salesA.records.set(row.targetRecordId, { ...record, record_id: 'recWrongPersonal123' });
+      if (kind === 'revoked' || kind === 'baseline_changed') f.salesA.hooks.beforeRead = () => f.mirror.put(kind === 'revoked' ? { ...row, state: 'revoked' } : { ...row, baseValues: { ...row.baseValues, wxStatus: '未通过' } });
+      assert.deepEqual(await f.mirror.discoverRecentFeedback(), [], kind);
+      assert.equal(f.salesA.metrics.list, 0, kind);
+      assert.equal(f.log.some(entry => entry.op === 'update'), false, kind);
+    } finally { f.close(); }
+  }
+});
+
+test('discovery is gated while ordinary reconciliation is busy, disabled or already cancelled', async () => {
+  const tick = Date.now(), f = fixture({ now: () => tick });
+  try {
+    await recentCopies(f, 1, tick); const reads = f.salesA.metrics.read, metadata = f.salesA.metrics.schema;
+    f.mirror.busy = true; assert.deepEqual(await f.mirror.discoverRecentFeedback(), []); f.mirror.busy = false;
+    f.config.mirrors.enabled = false; assert.deepEqual(await f.mirror.discoverRecentFeedback(), []); f.config.mirrors.enabled = true;
+    f.config.enabled = false; assert.deepEqual(await f.mirror.discoverRecentFeedback(), []); f.config.enabled = true;
+    const controller = new AbortController(); controller.abort(); assert.deepEqual(await f.mirror.discoverRecentFeedback(controller.signal), []);
+    assert.equal(f.salesA.metrics.read, reads); assert.equal(f.salesA.metrics.schema, metadata);
+  } finally { f.close(); }
+});
+
+test('recent discovery respects existing feedback review, retry backoff and shared rate-limit cooldown', async () => {
+  let tick = Date.now(); const f = fixture({ now: () => tick });
+  try {
+    const [row] = await recentCopies(f, 1, tick);
+    f.salesA.records.get(row.targetRecordId).fields['Wechat status'] = '未通过';
+    const reads = f.salesA.metrics.read, metadata = f.salesA.metrics.schema;
+    f.mirror.put({ ...row, feedbackBlocked: true }); assert.deepEqual(await f.mirror.discoverRecentFeedback(), []);
+    f.mirror.put({ ...row, feedbackNextAttemptAt: tick + 10_000 }); assert.deepEqual(await f.mirror.discoverRecentFeedback(), []);
+    f.mirror.put(row); f.mirror.detailCooldownUntil = tick + 10_000; assert.deepEqual(await f.mirror.discoverRecentFeedback(), []);
+    assert.equal(f.salesA.metrics.read, reads); assert.equal(f.salesA.metrics.schema, metadata);
+    tick += 10_000;
+    const changes = databaseChanges(f);
+    assert.deepEqual(await f.mirror.discoverRecentFeedback(), [{ appToken: row.target.appToken, tableId: row.target.tableId, recordId: row.targetRecordId }]);
+    assert.equal(databaseChanges(f), changes);
+  } finally { f.close(); }
+});
+
+test('cancelled probes return promptly even if a fake transport ignores abort and cannot accumulate concurrent reads', async () => {
+  const tick = Date.now(), f = fixture({ now: () => tick }); let release;
+  try {
+    await recentCopies(f, 1, tick);
+    let entered; const waiting = new Promise(resolve => { entered = resolve; });
+    f.salesA.hooks.beforeRead = async () => { entered(); await new Promise(resolve => { release = resolve; }); };
+    const changes = databaseChanges(f), reads = f.salesA.metrics.read;
+    const controller = new AbortController(), running = f.mirror.discoverRecentFeedback(controller.signal); await waiting;
+    controller.abort(); assert.deepEqual(await running, []);
+    assert.equal(f.mirror.busy, false);
+    assert.deepEqual(await f.mirror.discoverRecentFeedback(), []);
+    assert.equal(f.salesA.metrics.read - reads, 1); assert.equal(databaseChanges(f), changes);
+    release(); await delay(0); f.salesA.hooks.beforeRead = null;
+    assert.deepEqual(await f.mirror.discoverRecentFeedback(), []);
+    assert.equal(f.salesA.metrics.read - reads, 2);
+  } finally { release?.(); f.close(); }
+});
+
 test('ensure re-reads source ownership, copies minimum fields and returns only the sales Base URL', async () => {
   const f = fixture();
   try {

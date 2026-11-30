@@ -142,237 +142,80 @@ test('recent search reuses its read-only date schema and refreshes it after a re
   assert.deepEqual([schemaReads, searches], [3, 5]);
 });
 
-test('a Feishu SDK status event with select IDs and a seconds timestamp generates just one reminder', async t => {
-  const { EventDispatcher } = await import('@larksuiteoapi/node-sdk');
-  const { WorkflowEvents } = await import('./events.mjs');
-  const id = 'recLeadsdkSelect', config = configuration();
-  config.fields.leads.wxStatus.types = [3];
-  const client = new Client([lead('sdkSelect', { owner: 'ou_offlineSalesA' })]);
-  const fieldId = config.fields.leads.wxStatus.fieldId;
-  Object.assign(client.schema.find(field => field.field_id === fieldId), { type: 3, property: {
-    options: [{ id: 'optOfflineBefore', name: '待添加' }, { id: 'optOfflineAfter', name: '未通过' }],
-  } });
-  let now = masterEditTime, dispatcher;
-  const { engine } = await fixture(t, { config, client, now: () => now });
-  class OfflineWS {
-    constructor(options) { this.options = options; }
-    start({ eventDispatcher }) { dispatcher = eventDispatcher; this.options.onReady(); }
-    close() {}
-  }
-  const events = new WorkflowEvents(config, { sdkLoader: async () => ({ EventDispatcher, WSClient: OfflineWS }) });
-  t.after(() => events.stop());
-  await events.start(event => engine.acceptEvent(event));
-  now += 1_504;
-  directStatusEdit(client, id, { editedAt: now });
-  client.records.get(id).last_modified_time = String(now);
-  const type = 'drive.file.bitable_record_changed_v1';
-  const input = { schema: '2.0', header: { event_type: type, event_id: 'offline-select-event' }, event: {
-    file_token: config.appToken, table_id: config.tableIds.leads, revision: '42', update_time: Math.floor(now / 1000),
-    operator_id: { open_id: 'ou_offlineSalesA' }, action_list: [{ action: 'record_edited', record_id: id,
-      before_value: [{ field_id: fieldId, field_value: '"optOfflineBefore"' }],
-      after_value: [{ field_id: fieldId, field_value: '["optOfflineAfter"]' }],
-    }],
-  } };
-  await dispatcher.invoke(input);
-  await engine.processPendingEvents();
-  assert.deepEqual(engine.status().masterStatusCheckCounts, { CONFIRMED: 1 });
-  assert.equal(client.sent.length, 1);
-  assert.equal(client.sent[0].recipientOpenId, 'ou_offlineOperatorA');
-  assert.match(client.sent[0].text, /微信状态：未通过/);
-  await dispatcher.invoke({ ...input, header: { ...input.header, event_id: 'offline-select-retry' } });
-  await engine.processPendingEvents();
-  assert.equal(client.sent.length, 1);
-  const unknown = clone(input);
-  unknown.header.event_id = 'offline-unknown-option';
-  unknown.event.revision = 43;
-  unknown.event.action_list[0].after_value[0].field_value = '{"id":"optOfflineMissing","name":"未通过"}';
-  await dispatcher.invoke(unknown);
-  await engine.processPendingEvents();
-  assert.equal(engine.status().masterStatusCheckCounts.SELECT_OPTION_UNKNOWN, 1);
-  assert.equal(client.sent.length, 1);
-});
+for (const mode of ['quick', 'scan']) test(`master status stays silent through ${mode} while master records are processed`, async t => {
+  const assigned = lead(`direct${mode}`, { owner: 'ou_offlineSalesA' });
+  const initialHistory = lead('quietHistory', { owner: 'ou_offlineSalesA', wxStatus: '号码错误' });
+  const client = new Client([assigned, initialHistory]);
+  const { engine } = await fixture(t, { client, now: () => masterEditTime });
+  const incoming = lead(`incoming${mode}`);
+  client.add(incoming);
+  const target = { appToken: engine.config.appToken, tableId: engine.config.tableIds.leads };
+  const proof = directStatusEdit(client, assigned.record_id);
+  const fromOldBinary = masterStatusEvent(engine, `legacy-master-${mode}`, proof);
+  engine.put('v2_inbox', { ...fromOldBinary, state: 'pending', receivedAt: engine.stamp() });
+  const replay = masterStatusEvent(engine, `replayed-master-${mode}`, proof);
+  assert.equal(engine.acceptEvent(replay), true);
+  assert.equal(engine.get('v2_inbox', replay.id).statusEdits, undefined);
+  engine.acceptEvent(targetEvent(target, `intake-${mode}`, incoming.record_id, 'record_added'));
 
-for (const path of ['quick', 'scan']) test(`direct master status by its current sales owner notifies exactly once through ${path}`, async t => {
-  let now = masterEditTime;
-  const id = `recLeaddirect${path}`, record = lead(`direct${path}`, { owner: 'ou_offlineSalesA' });
-  const { engine, client } = await fixture(t, { client: new Client([record]), now: () => now });
-  now += 1000;
-  const edit = directStatusEdit(client, id, { editedAt: now });
-  const proofReads = [], read = client.readRecord.bind(client);
-  client.readRecord = async (table, recordId, options) => { proofReads.push(options); return read(table, recordId); };
-  assert.equal(engine.acceptEvent(masterStatusEvent(engine, `direct-event-${path}`, edit)), true);
-  if (path === 'quick') {
-    client.listRecords = async () => { throw new Error('targeted direct status must not wait for a full list'); };
-    await engine.processPendingEvents();
-  } else await engine.scan({ apply: true });
-  assert.equal(client.sent.length, 1); assert.equal(client.sent[0].recipientOpenId, 'ou_offlineOperatorA');
-  assert.match(client.sent[0].text, /微信状态：未通过/);
-  assert.equal(statusTasks(engine).length, 1); assert.equal(statusTasks(engine)[0].state, 'sent');
-  assert.ok(proofReads.some(options => options?.automaticFields === true));
-  assert.equal(client.writes.length, 0);
-  engine.acceptEvent(masterStatusEvent(engine, `same-revision-other-id-${path}`, edit));
-  await engine.processPendingEvents(); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 1); assert.equal(statusTasks(engine).length, 1);
-});
-
-test('a verified direct status arriving after a snapshot-only scan still notifies once and later revisions can notify again', async t => {
-  let now = masterEditTime;
-  const id = 'recLeadsnapshotFirst';
-  const { engine, client } = await fixture(t, { client: new Client([lead('snapshotFirst', { owner: 'ou_offlineSalesA' })]), now: () => now });
-  now += 1000;
-  const edit = directStatusEdit(client, id, { editedAt: now });
+  if (mode === 'quick') await engine.processPendingEvents();
+  else assert.equal((await engine.scan({ apply: true })).ok, true);
   await engine.scan({ apply: true });
-  assert.equal(engine.get('v2_snapshots', id).view.wxStatus, '未通过');
-  assert.equal(client.sent.length, 0); assert.equal(statusTasks(engine).length, 0);
-  engine.acceptEvent(masterStatusEvent(engine, 'late-proof-after-snapshot', edit));
-  await engine.processPendingEvents(); await engine.scan({ apply: true });
-  assert.equal(client.sent.length, 1); assert.equal(statusTasks(engine).length, 1);
-  now += 1000;
-  const passed = directStatusEdit(client, id, { revision: 42, editedAt: now, from: '未通过', to: '通过' });
-  engine.acceptEvent(masterStatusEvent(engine, 'later-passed-proof', passed)); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 1);
-  now += 1000;
-  const later = directStatusEdit(client, id, { revision: 43, editedAt: now, from: '通过', to: '未通过' });
-  engine.acceptEvent(masterStatusEvent(engine, 'later-negative-proof', later)); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 2); assert.equal(statusTasks(engine).length, 2);
-  engine.acceptEvent(masterStatusEvent(engine, 'replayed-old-revision-after-later-change', edit)); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 2);
-});
-
-test('direct master status stays silent for another actor, unknown owner, stale source status or stale automatic evidence', async t => {
-  for (const cause of ['other_actor', 'unknown_owner', 'source_status', 'modified_actor', 'modified_time', 'no_automatic_fields']) await t.test(cause, async t => {
-    let now = masterEditTime;
-    const id = `recLeadproof${cause}`;
-    const { engine, client } = await fixture(t, { client: new Client([lead(`proof${cause}`, { owner: 'ou_offlineSalesA' })]), now: () => now });
-    now += 1000;
-    const actor = cause === 'other_actor' ? 'ou_offlineSalesB' : cause === 'unknown_owner' ? 'ou_unknownSales' : 'ou_offlineSalesA';
-    if (cause === 'unknown_owner') {
-      client.change(id, { owner: actor });
-      const snapshot = engine.get('v2_snapshots', id); engine.put('v2_snapshots', { ...snapshot, view: { ...snapshot.view, owner: actor } });
-    }
-    const edit = directStatusEdit(client, id, { actor, editedAt: now });
-    const raw = client.records.get(id);
-    if (cause === 'source_status') client.change(id, { wxStatus: '号码错误' });
-    if (cause === 'modified_actor') raw.last_modified_by = { id: 'ou_offlineSalesB' };
-    if (cause === 'modified_time') raw.last_modified_time = now + 1;
-    if (cause === 'no_automatic_fields') { delete raw.last_modified_by; delete raw.last_modified_time; }
-    engine.acceptEvent(masterStatusEvent(engine, `untrusted-direct-${cause}`, edit));
-    await engine.processPendingEvents(); await engine.scan({ apply: true });
-    assert.equal(client.sent.length, 0); assert.equal(statusTasks(engine).length, 0);
-  });
-});
-
-test('malformed direct status proof cannot create a status task or crash normal reconciliation', async t => {
-  const variants = [
-    edit => ({ ...edit, actor: '' }), edit => ({ ...edit, revision: -1 }), edit => ({ ...edit, revision: 1.5 }),
-    edit => ({ ...edit, revision: '41' }), edit => ({ ...edit, editedAt: 'not-a-time' }),
-    edit => ({ ...edit, from: {} }), edit => ({ ...edit, to: {} }),
-    edit => ({ ...edit, recordId: 'recUnrelatedProof' }), edit => ({ ...edit, from: edit.to }),
-  ];
-  for (const [index, transform] of variants.entries()) await t.test(`invalid proof ${index + 1}`, async t => {
-    let now = masterEditTime;
-    const id = `recLeadmalformed${index}`;
-    const { engine, client } = await fixture(t, { client: new Client([lead(`malformed${index}`, { owner: 'ou_offlineSalesA' })]), now: () => now });
-    now += 1000;
-    const edit = directStatusEdit(client, id, { editedAt: now });
-    const event = masterStatusEvent(engine, `malformed-direct-${index}`, edit); event.statusEdits = [transform(edit)];
-    try { engine.acceptEvent(event); } catch (error) { assert.match(error.code || '', /^[A-Z0-9_]{1,80}$/); }
-    await engine.processPendingEvents(); await engine.scan({ apply: true });
-    assert.equal(client.sent.length, 0); assert.equal(statusTasks(engine).length, 0);
-  });
-});
-
-test('ordinary master edits without field provenance and initial negative history do not manufacture direct status notices', async t => {
-  let now = masterEditTime;
-  const initial = lead('initialDirectNegative', { owner: 'ou_offlineSalesA', wxStatus: '未通过' });
-  initial.last_modified_by = { id: 'ou_offlineSalesA' }; initial.last_modified_time = now - 1000;
-  const { engine, client } = await fixture(t, { client: new Client([initial, lead('noDirectProof', { owner: 'ou_offlineSalesA' })]), now: () => now });
-  now += 1000;
-  directStatusEdit(client, 'recLeadnoDirectProof', { editedAt: now });
-  engine.acceptEvent(targetEvent({ appToken: engine.config.appToken, tableId: engine.config.tableIds.leads }, 'ordinary-master-edit-without-proof', 'recLeadnoDirectProof'));
-  engine.acceptEvent(masterStatusEvent(engine, 'late-initial-negative-event', { recordId: initial.record_id, actor: 'ou_offlineSalesA', revision: 1, editedAt: masterEditTime - 1000, from: '待添加', to: '未通过' }));
-  await engine.processPendingEvents(); await engine.scan({ apply: true });
-  assert.equal(client.sent.length, 0); assert.equal(statusTasks(engine).length, 0);
-});
-
-test('a newly received historical edit cannot use an earlier installed version’s activation date', async t => {
-  let now = masterEditTime;
-  const id = 'recLeadHistoricalProof';
-  const { engine, client } = await fixture(t, { client: new Client([lead('HistoricalProof', { owner: 'ou_offlineSalesA' })]), now: () => now });
-  engine.setMeta('master_status_edit_since', now - 60_000);
-  const edit = directStatusEdit(client, id, { editedAt: now - 10_000 });
-  engine.acceptEvent(masterStatusEvent(engine, 'old-proof-receipt-after-upgrade', edit));
-  engine.put('v2_inbox', { id: 'old-proof-already-in-inbox', state: 'pending', recordIds: [id], statusEdits: [edit] });
-  await engine.processPendingEvents();
-  assert.equal(client.sent.length, 0);
+  assert.equal(engine.get('v2_inbox', fromOldBinary.id).state, 'done');
+  assert.equal(engine.get('v2_snapshots', assigned.record_id).view.wxStatus, '未通过');
+  assert.equal(engine.get('v2_snapshots', incoming.record_id).phase, 'assigned');
+  assert.deepEqual(client.sent.map(message => message.title), [engine.config.notification.title]);
   assert.equal(statusTasks(engine).length, 0);
 });
 
-for (const first of ['personal', 'master']) test(`personal writeback and direct master proof for one transition deliver once with ${first} first`, async t => {
-  let now = masterEditTime;
-  const id = `recLeadcrossOrigin${first}`;
-  const { engine, client, mirror } = await fixture(t, { client: new Client([lead(`crossOrigin${first}`, { owner: 'ou_offlineSalesA' })]), now: () => now });
-  now += 1000;
-  let edit;
-  if (first === 'personal') {
-    mirror.editSalesStatus(id, '未通过');
-    edit = directStatusEdit(client, id, { editedAt: now });
-    await engine.scan({ apply: true }); assert.equal(client.sent.length, 1);
-    engine.acceptEvent(masterStatusEvent(engine, `master-echo-after-${first}`, edit)); await engine.processPendingEvents();
-  } else {
-    edit = directStatusEdit(client, id, { editedAt: now });
-    engine.acceptEvent(masterStatusEvent(engine, `direct-before-${first}`, edit)); await engine.processPendingEvents();
-    assert.equal(client.sent.length, 1);
-    mirror.statusReceipts.set(id, { id: 'offline-overlapping-personal-receipt', owner: 'ou_offlineSalesA', from: '待添加', to: '未通过' });
-    await engine.scan({ apply: true });
-  }
-  engine.acceptEvent(masterStatusEvent(engine, `new-id-same-transition-${first}`, edit));
-  await engine.processPendingEvents(); await engine.scan({ apply: true });
-  assert.equal(client.sent.length, 1); assert.equal(statusTasks(engine).length, 1); assert.equal(statusTasks(engine)[0].state, 'sent');
-});
-
-test('verified master status revision remains deduplicated across SQLite restart while a new revision can notify', async t => {
-  const directory = mkdtempSync(path.join(tmpdir(), 'workflow-master-proof-'));
-  const dbPath = path.join(directory, 'workflow.sqlite'), id = 'recLeaddurableDirect';
-  let now = masterEditTime, resumed;
-  const { engine, client } = await fixture(t, { dbPath, now: () => now, client: new Client([lead('durableDirect', { owner: 'ou_offlineSalesA' })]) });
+test('upgrading old master reminders keeps sent receipts and unknown sends while personal reminders still deliver once', async t => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'workflow-personal-status-'));
+  const dbPath = path.join(folder, 'workflow.sqlite');
+  const owner = 'ou_offlineSalesA';
+  const personalRecord = lead('existingPersonal', { owner });
+  const client = new Client([personalRecord]);
+  const { engine, mirror } = await fixture(t, { client, dbPath, now: () => masterEditTime });
+  let resumed;
   t.after(async () => {
-    await resumed?.close(); await engine.close();
-    assert.equal(path.dirname(path.resolve(directory)), path.resolve(tmpdir()));
-    rmSync(directory, { recursive: true, force: true });
+    await resumed?.close();
+    await engine.close();
+    assert.equal(path.dirname(path.resolve(folder)), path.resolve(tmpdir()));
+    rmSync(folder, { recursive: true, force: true });
   });
-  now += 1000;
-  const edit = directStatusEdit(client, id, { editedAt: now });
-  engine.acceptEvent(masterStatusEvent(engine, 'first-persisted-master-proof', edit)); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 1);
-  await engine.close();
-  resumed = new WorkflowEngine({ config: configuration(), client, dbPath, now: () => now }); resumed.mirror = new Mirror(resumed);
-  resumed.acceptEvent(masterStatusEvent(resumed, 'other-event-id-after-master-restart', edit));
-  await resumed.processPendingEvents(); await resumed.scan({ apply: true });
-  assert.equal(client.sent.length, 1); assert.equal(statusTasks(resumed).length, 1);
-  now += 1000;
-  const later = directStatusEdit(client, id, { revision: 42, editedAt: now, from: '未通过', to: '号码错误' });
-  resumed.acceptEvent(masterStatusEvent(resumed, 'new-revision-after-master-restart', later)); await resumed.processPendingEvents();
-  assert.equal(client.sent.length, 2); assert.equal(statusTasks(resumed).length, 2);
-});
 
-test('a later genuine passed-to-failed master revision is not swallowed by an older personal failure notice', async t => {
-  let now = masterEditTime;
-  const id = 'recLeadnewRevisionAfterPersonal';
-  const { engine, client, mirror } = await fixture(t, { client: new Client([lead('newRevisionAfterPersonal', { owner: 'ou_offlineSalesA' })]), now: () => now });
-  now += 1000;
-  mirror.editSalesStatus(id, '未通过'); await engine.scan({ apply: true });
-  assert.equal(client.sent.length, 1); assert.equal(engine.get('v2_snapshots', id).view.wxStatus, '未通过');
-  // Both real edits occur between reads. The final view equals the old snapshot,
-  // but the authenticated new field revision explicitly proves a new transition.
-  now += 1000; client.change(id, { wxStatus: '通过' });
-  engine.acceptEvent(targetEvent({ appToken: engine.config.appToken, tableId: engine.config.tableIds.leads }, 'passed-between-snapshots', id));
-  now += 1000;
-  const edit = directStatusEdit(client, id, { revision: 42, editedAt: now, from: '通过', to: '未通过' });
-  engine.acceptEvent(masterStatusEvent(engine, 'real-new-failed-master-revision', edit)); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 2); assert.equal(statusTasks(engine).length, 2);
-  engine.acceptEvent(masterStatusEvent(engine, 'duplicate-real-new-failed-master-revision', edit)); await engine.processPendingEvents();
-  assert.equal(client.sent.length, 2);
+  mirror.editSalesStatus(personalRecord.record_id, '未通过');
+  engine.observe(await engine.readSource(personalRecord.record_id));
+  const personalTask = statusTasks(engine)[0];
+  assert.ok(personalTask.statusWritebackId);
+  for (const state of ['sent', 'pending', 'waiting_operator', 'sending', 'review']) {
+    engine.put('v2_outbox', {
+      id: `legacy-master-${state}`, recordId: `recLegacyMaster${state}`, kind: 'status', state,
+      statusEditRevision: 42, nextAttemptAt: masterEditTime + 600_000,
+      ...(state === 'sent' ? { messageId: 'original-feishu-message', sentAt: engine.stamp() } : {}),
+      ...(state === 'review' ? { errorCode: 'SEND_OUTCOME_UNKNOWN' } : {}),
+    });
+  }
+  const sentBefore = engine.get('v2_outbox', 'legacy-master-sent');
+  const reviewBefore = engine.get('v2_outbox', 'legacy-master-review');
+  await engine.close();
+
+  resumed = new WorkflowEngine({ config: configuration(), client, dbPath, now: () => masterEditTime + 1000 });
+  resumed.mirror = new Mirror(resumed);
+  assert.equal(resumed.get('v2_outbox', 'legacy-master-sending').state, 'review');
+  assert.equal(resumed.get('v2_outbox', 'legacy-master-sending').errorCode, 'SEND_OUTCOME_UNKNOWN');
+  client.operations.length = 0;
+  await resumed.drain(() => false);
+  await resumed.drain(() => false);
+  assert.deepEqual(resumed.get('v2_outbox', 'legacy-master-sent'), sentBefore);
+  assert.deepEqual(resumed.get('v2_outbox', 'legacy-master-review'), reviewBefore);
+  for (const state of ['pending', 'waiting_operator']) {
+    const item = resumed.get('v2_outbox', `legacy-master-${state}`);
+    assert.equal(item.state, 'cancelled');
+    assert.equal(item.errorCode, 'MASTER_STATUS_REMINDER_DISABLED');
+  }
+  assert.equal(client.operations.some(operation => operation.includes('recLegacyMaster')), false);
+  assert.deepEqual(client.sent.map(message => message.idempotencyKey), [personalTask.id]);
+  assert.equal(resumed.get('v2_outbox', personalTask.id).state, 'sent');
 });
 
 test('sales feedback is durable, deduplicated, and notifies only after a verified current negative writeback', async t => {
@@ -573,24 +416,121 @@ test('targeted event batches stop after ten records and continue durable progres
   assert.equal(client.sent.length, 12);
 });
 
-test('ten failed event records back off so a newer event can notify', async t => {
-  const { engine, client } = await fixture(t);
+test('a fresh lead outranks older failing event records, which still progress and back off', async t => {
+  let now = masterEditTime;
+  const { engine, client } = await fixture(t, { now: () => now });
   const blocked = [];
   for (let index = 0; index < 10; index++) { const record = lead(`blocked${index}`); client.add(record); blocked.push(record.record_id); }
   const newer = lead('afterBlocked'); client.add(newer);
   engine.acceptEvent({ id: 'event-blocked', appToken: engine.config.appToken, tableId: engine.config.tableIds.leads, recordIds: blocked });
+  now += 1000;
   engine.acceptEvent({ id: 'event-newer', appToken: engine.config.appToken, tableId: engine.config.tableIds.leads, recordIds: [newer.record_id] });
   const read = client.readRecord.bind(client); let failures = 0;
   client.readRecord = async (table, id) => {
     if (blocked.includes(id)) { failures++; throw Object.assign(new Error('offline record timeout'), { code: 'NETWORK_OR_TIMEOUT' }); }
     return read(table, id);
   };
-  assert.equal((await engine.processPendingEvents()).errors.length, 10);
-  assert.equal((await engine.processPendingEvents()).processed, 1);
+  assert.equal((await engine.processPendingEvents()).errors.length, 9);
+  assert.equal(client.operations[0], `read:${newer.record_id}`);
+  assert.equal(client.sent.length, 1);
+  assert.equal((await engine.processPendingEvents()).errors.length, 1);
   assert.equal(failures, 10); assert.equal(client.sent.length, 1);
   const queued = engine.get('v2_inbox', 'event-blocked');
   assert.equal(queued.state, 'pending');
-  assert(Object.values(queued.retryAtByRecord).every(at => at > Date.now()));
+  assert(Object.values(queued.retryAtByRecord).every(at => at > now));
+});
+
+test('an early creation event survives a missing initial read and a full pass before the row is visible', async t => {
+  let now = masterEditTime;
+  const { engine, client } = await fixture(t, { now: () => now });
+  const record = lead('LateVisible');
+  const event = { id: 'event-before-source-visible', appToken: engine.config.appToken, tableId: engine.config.tableIds.leads, recordIds: [record.record_id] };
+  engine.acceptEvent(event);
+  const attempt = await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(attempt.errors[0]?.code, 'SOURCE_NOT_FOUND');
+  await engine.scan({ apply: true });
+  assert.equal(engine.get('v2_inbox', event.id).state, 'pending');
+  client.add(record);
+  now += 30_000;
+  await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(client.sent.length, 1);
+});
+
+test('pending details survive local midnight and restart, then dispatch once without a new event or full scan', async t => {
+  let now = Date.parse('2026-11-30T23:59:00+08:00');
+  const folder = mkdtempSync(path.join(tmpdir(), 'workflow-cross-day-'));
+  const dbPath = path.join(folder, 'workflow.sqlite');
+  const { engine, client } = await fixture(t, { dbPath, now: () => now });
+  const record = lead('CrossDay', { needs: '' });
+  let restarted;
+  t.after(async () => { await restarted?.close(); await engine.close(); rmSync(folder, { recursive: true, force: true }); });
+  client.add(record);
+  engine.acceptEvent({ id: 'cross-day-incomplete', appToken: engine.config.appToken, tableId: engine.config.tableIds.leads, recordIds: [record.record_id] });
+  await engine.processPendingEvents({ includeRetries: true });
+  const wait = engine.get('v2_snapshots', record.record_id);
+  assert.equal(wait.phase, 'awaiting_details');
+  assert.equal(engine.nextTargetRetryAt(), wait.awaitingRetryAt);
+  assert.equal(client.sent.length, 0);
+  await engine.close();
+  now = wait.awaitingRetryAt;
+  client.change(record.record_id, { needs: '仅用于跨日测试' });
+  client.listRecords = async () => assert.fail('cross-day recheck must read only tracked records');
+  restarted = new WorkflowEngine({ config: configuration(), client, dbPath, now: () => now });
+  restarted.mirror = new Mirror(restarted);
+  await restarted.processPendingEvents({ includeRetries: true });
+  await restarted.processPendingEvents({ includeRetries: true });
+  assert.equal(restarted.get('v2_snapshots', record.record_id).phase, 'assigned');
+  assert.equal(client.sent.length, 1);
+});
+
+test('a missed personal edit is queued once and its status receipt is sent before an unrelated sales notice', async t => {
+  const saved = lead('RecentSalesFeedback', { owner: 'ou_offlineSalesA' });
+  const { engine, client, mirror } = await fixture(t, { client: new Client([saved]) });
+  const target = engine.config.members[0].target, targetRecordId = 'recOfflinePersonalFeedback';
+  const hint = { appToken: target.appToken, tableId: target.tableId, recordId: targetRecordId };
+  mirror.discoverRecentFeedback = async () => [hint, hint];
+  mirror.feedbackForRecord = async request => {
+    assert.equal(request.targetRecordId, targetRecordId);
+    mirror.editSalesStatus(saved.record_id, '未通过');
+    return { statusSources: [await engine.readSource(saved.record_id)], sourceWrites: 1 };
+  };
+  const { signal } = new AbortController();
+  assert.equal(await engine.discoverRecentFeedback(signal), 1);
+  assert.equal(await engine.discoverRecentFeedback(signal), 0);
+  const later = lead('OrdinaryNew'); client.add(later);
+  engine.acceptEvent({ id: 'ordinary-new', appToken: engine.config.appToken, tableId: engine.config.tableIds.leads, recordIds: [later.record_id] });
+  await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(client.sent[0].recipientOpenId, 'ou_offlineOperatorA');
+  assert.equal(client.sent[1].recipientOpenId, 'ou_offlineSalesA');
+  await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(client.sent.length, 2);
+});
+
+test('missed lead discovery advances one page across midnight while full reconciliation is interrupted', async t => {
+  let now = Date.parse('2026-11-30T23:30:00+08:00');
+  const { engine, client } = await fixture(t, { now: () => now });
+  const assigned = lead('PreviouslyAssigned', { owner: 'ou_offlineSalesA' });
+  const missing = lead('MissedBeforeMidnight'), beforeActivation = lead('QuietPreActivation');
+  const initial = now, pages = [], api = client.api.bind(client);
+  client.api = async (url, options) => {
+    if (!url.endsWith('/records')) return api(url, options);
+    assert.equal(options.method, 'GET');
+    const token = options.query.page_token;
+    pages.push(token ?? null);
+    return token ? { items: [{ ...missing, created_time: initial + 5000 }], has_more: false } :
+      { items: [{ ...assigned, created_time: initial + 1000 }, { ...beforeActivation, created_time: initial - 1000 }], has_more: true, page_token: 'offline-next' };
+  };
+  const { signal } = new AbortController();
+  now += 35 * 60_000;
+  assert.equal(await engine.discoverMissedLeads(signal), 0);
+  assert.equal(await engine.discoverMissedLeads(signal), 0);
+  now += 60_000;
+  assert.equal(await engine.discoverMissedLeads(signal), 1);
+  assert.deepEqual(pages, [null, 'offline-next']);
+  assert.deepEqual(engine.pendingEvents().flatMap(event => event.recordIds), [missing.record_id]);
+  client.add(missing);
+  await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(client.sent.length, 1);
 });
 
 test('a fast unknown send outcome stays in review through reconciliation without replay', async t => {
