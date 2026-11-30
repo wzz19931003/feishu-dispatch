@@ -475,7 +475,13 @@ test('operator candidates use validated local registry and URL results write onl
   assert.equal(f.client.rows.get(operator.recordId).fields.本人客资只读入口, url);
   assert.equal(f.client.rows.get(operator.recordId).fields.个人表链接, previousForm);
   assert.deepEqual(Object.keys(f.client.writes[0].fields).sort(), ['最近处理时间', '本人客资只读入口'].sort());
-  assert.equal((await f.roster.recordOperatorViewUrls([{ ...operator, url }])).updated, 0);
+  await f.roster.refresh({ apply: true });
+  const beforeQuiet = f.client.calls.length;
+  assert.deepEqual(await f.roster.recordOperatorViewUrls([{ ...operator, url }]), { updated: 0, skipped: 1, errors: [] });
+  assert.equal(f.client.calls.length, beforeQuiet);
+  f.client.change('Operator', { operatorViewUrl: '' });
+  assert.deepEqual(await f.roster.recordOperatorViewUrls([{ ...operator, url }]), { updated: 1, skipped: 0, errors: [] });
+  assert.equal(f.client.calls.slice(beforeQuiet).filter(call => call.method === 'GET').length, 6);
   f.client.change('Operator', { enabled: false });
   assert.equal((await f.roster.recordOperatorViewUrls([{ ...operator, url: `${url}Changed` }])).updated, 0);
   assert.equal((await f.roster.recordOperatorViewUrls([{ ...operator, url: 'https://outside.invalid/base/OfflineOperatorView12345' }])).errors[0].code, 'STAFF_OPERATOR_URL_INVALID');

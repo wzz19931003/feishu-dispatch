@@ -112,6 +112,23 @@ test('ensure re-reads source ownership, copies minimum fields and returns only t
   } finally { f.close(); }
 });
 
+test('a confirmed copy needs no extra sweep until source values, ownership or deferred details change', async () => {
+  const f = fixture({ detailColumns: true, firstWriteDetails: true });
+  try {
+    const original = await f.readSource('recSource1');
+    assert.equal(f.mirror.needsReconciliationForView(original), true);
+    await f.mirror.ensure(original);
+    const measuredReads = f.salesA.metrics.read + f.salesA.metrics.list + f.salesA.metrics.schema;
+    assert.equal(f.mirror.needsReconciliationForView(original), false);
+    assert.equal(f.mirror.needsReconciliationForView({ ...original, owner: '' }), true);
+    assert.equal(f.mirror.needsReconciliationForView({ ...original, needs: 'changed' }), true);
+    assert.equal(f.mirror.needsReconciliationForView(original, { detailsChanged: true }), true);
+    f.mirror.saveDetailJob(f.mirror.latest(original.id).id, { pending: true });
+    assert.equal(f.mirror.needsReconciliationForView(original), true);
+    assert.equal(f.salesA.metrics.read + f.salesA.metrics.list + f.salesA.metrics.schema, measuredReads);
+  } finally { f.close(); }
+});
+
 test('trusted mapping survives SQLite restart and never trusts editable child source IDs', async () => {
   const folder = mkdtempSync(path.join(tmpdir(), 'mirror-test-')), filename = path.join(folder, 'mirror.sqlite');
   const f = fixture({ filename }); let reopened, sourceClosed = false;

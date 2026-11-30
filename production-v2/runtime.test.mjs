@@ -77,7 +77,7 @@ test('the runner preempts only deferred work when a core event arrives', { timeo
   const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-idle-fixture-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
-  let eventHandler, scans = 0;
+  let eventHandler, eventQueued = false;
   const calls = [];
   class FakeEvents {
     status() { return { state: eventHandler ? 'connected' : 'idle' }; }
@@ -89,10 +89,10 @@ test('the runner preempts only deferred work when a core event arrives', { timeo
     async scan(options) {
       assert.equal(options.deferSalesDetails, true);
       calls.push('core scan');
-      if (++scans === 2) requestStop(root);
       return { ok: true, salesDetailsReady: true };
     },
-    async acceptEvent() { calls.push('core event'); return true; },
+    async acceptEvent() { calls.push('core event'); eventQueued = true; return true; },
+    async processPendingEvents() { if (eventQueued) { calls.push('targeted event'); requestStop(root); } },
     async syncDeferredSalesDetails({ signal }) {
       calls.push('idle slice');
       await eventHandler({ id: 'fixture-event' });
@@ -104,7 +104,40 @@ test('the runner preempts only deferred work when a core event arrives', { timeo
   };
   await run({ enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 600 },
     { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
-  assert.deepEqual(calls, ['core scan', 'idle slice', 'core event', 'idle cancelled', 'core scan', 'closed']);
+  assert.deepEqual(calls, ['core scan', 'idle slice', 'core event', 'idle cancelled', 'targeted event', 'closed']);
+});
+
+test('twenty completed record events leave the regular sweep on its original schedule', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-targeted-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: start });
+  const scans = [];
+  let eventHandler, queued = 0, processed = 0, finished = false;
+  class FakeEvents {
+    status() { return { state: eventHandler ? 'connected' : 'idle' }; }
+    async start(handler) { eventHandler = handler; }
+    async stop() {}
+  }
+  const engine = {
+    status: () => ({ initialized: true }), async acceptEvent() { queued++; return true; },
+    nextTargetRetryAt() { return queued ? Date.now() : null; }, fullRetryTimes() { return {}; },
+    async processPendingEvents({ includeRetries }) { assert.equal(includeRetries, true); processed += queued; queued = 0; },
+    async scan() { scans.push(Date.now()); if (scans.length === 2) requestStop(root); return { ok: true }; }, async close() {},
+  };
+  const running = run({ enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 600 },
+    { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i <= 610 && !finished; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    if (i >= 4 && i < 44 && i % 2 === 0) await eventHandler({ id: `fixture-event-${i}` });
+    t.mock.timers.tick(1000);
+  }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.equal(processed, 20);
+  assert.deepEqual(scans, [start, start + 600_000]);
 });
 
 test('sales details use their own readiness signal while an operator-link error remains visible', async t => {
@@ -358,13 +391,14 @@ test('a personal event aborts attachment work and resumes core without the extra
   const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-attachment-priority-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
-  let eventHandler, scans = 0;
+  let eventHandler, queued = false;
   const calls = [];
   class FakeEvents { status() { return { state: eventHandler ? 'connected' : 'idle' }; } async start(handler) { eventHandler = handler; } async stop() {} }
   const engine = {
-    status: () => ({ initialized: true }), async acceptEvent() { return true; },
+    status: () => ({ initialized: true }), async acceptEvent() { queued = true; return true; },
     isSalesEvent: event => event.appToken === 'PERSONAL' && event.tableId === 'PERSONAL-TABLE',
-    async scan() { scans++; calls.push('core'); if (scans === 2) requestStop(root); return { ok: true }; },
+    async scan() { calls.push('core'); return { ok: true }; },
+    async processPendingEvents() { if (queued) { calls.push('targeted feedback'); requestStop(root); } },
     attachmentDueAt() { return 0; },
     async syncDeferredAttachments({ signal }) {
       calls.push('attachment');
@@ -374,7 +408,7 @@ test('a personal event aborts attachment work and resumes core without the extra
   };
   await run({ enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE' },
     { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
-  assert.deepEqual(calls, ['core', 'attachment', 'attachment cancelled', 'core']);
+  assert.deepEqual(calls, ['core', 'attachment', 'attachment cancelled', 'targeted feedback']);
 });
 function fakeSdk(){
   const captured={closes:0,handlers:{}};

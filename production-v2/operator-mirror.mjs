@@ -191,10 +191,10 @@ export class OperatorMirror {
         resource = await this.provisioningStep(resource, operator, 'member', 'verify', shouldStop,
           beforeMutation => this.client.addMember(resource.baseToken, { openId: operator.openId, perm: 'view', beforeMutation }), () => ({}));
       } else if (resource.stage === 'verify' || resource.stage === 'ready') {
-        await this.auditResource(resource);
         await this.guard(operator, shouldStop);
+        const fields = await this.auditResource(resource);
         this.resolve(resource.id);
-        return this.save('resources', { ...resource, stage: 'ready', errorCode: null });
+        return { resource: this.save('resources', { ...resource, stage: 'ready', errorCode: null }), fields };
       } else fail('OPERATOR_RESOURCE_STAGE_INVALID');
     }
     fail('OPERATOR_RESOURCE_STEP_LIMIT');
@@ -450,8 +450,7 @@ export class OperatorMirror {
         if (stop(shouldStop)) break;
         const beforeWrites = this.writes;
         try {
-          const resource = await this.prepare(operator, shouldStop);
-          const fields = await this.auditResource(resource);
+          const { resource, fields } = await this.prepare(operator, shouldStop);
           const records = await this.snapshot(resource);
           const trusted = new Set(this.all('copies').filter(row => row.operatorId === resource.id).map(row => row.targetRecordId));
           for (const id of records.keys()) if (!trusted.has(id)) fail('OPERATOR_UNTRUSTED_CHILD_RECORD');

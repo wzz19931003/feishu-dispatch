@@ -112,6 +112,36 @@ test('recent lead search recovers a new record without replaying prior, observed
   assert.equal(await engine.discoverRecentLeads(controller.signal), 0);
 });
 
+test('recent search reuses its read-only date schema and refreshes it after a rename error', async t => {
+  let now = masterEditTime;
+  const config = configuration(), client = new Client();
+  const date = { fieldId: 'fldIntakeDate123', types: [5] };
+  config.fields.leads.leadDate = date;
+  client.schema.push({ field_id: date.fieldId, field_name: '录入日期', type: 5 });
+  const { engine } = await fixture(t, { config, client, now: () => now });
+  const originalApi = client.api.bind(client);
+  client.tablePath = id => `/${id}`;
+  let name = '录入日期', schemaReads = 0, searches = 0;
+  client.api = async (route, options) => {
+    if (!route.endsWith('/search')) { schemaReads++; return originalApi(route, options); }
+    searches++;
+    if (options.body.sort[0].field_name !== name) throw Object.assign(new Error('renamed offline'), { code: 'FIELD_NOT_FOUND' });
+    return { items: [] };
+  };
+  const signal = new AbortController().signal;
+  await engine.discoverRecentLeads(signal);
+  now += 25_000;
+  await engine.discoverRecentLeads(signal);
+  assert.deepEqual([schemaReads, searches], [1, 2]);
+  client.schema.at(-1).field_name = name = '新录入日期';
+  await assert.rejects(engine.discoverRecentLeads(signal), { code: 'FIELD_NOT_FOUND' });
+  await engine.discoverRecentLeads(signal);
+  assert.deepEqual([schemaReads, searches], [2, 4]);
+  now += 5 * 60_000;
+  await engine.discoverRecentLeads(signal);
+  assert.deepEqual([schemaReads, searches], [3, 5]);
+});
+
 test('a Feishu SDK status event with select IDs and a seconds timestamp generates just one reminder', async t => {
   const { EventDispatcher } = await import('@larksuiteoapi/node-sdk');
   const { WorkflowEvents } = await import('./events.mjs');
@@ -571,6 +601,48 @@ test('a fast unknown send outcome stays in review through reconciliation without
   await engine.processPendingEvents(); await engine.scan({ apply: true });
   assert.equal(client.sent.length, 1);
   assert.equal(engine.all('v2_outbox').find(task => task.recordId === record.record_id).state, 'review');
+});
+
+test('a due known send rejection is retried on its own record with the prior delivery key', async t => {
+  let now = masterEditTime;
+  const { engine, client, mirror } = await fixture(t, { now: () => now });
+  const record = lead('TargetedMessageRetry'); client.add(record);
+  engine.acceptEvent(targetEvent({ appToken: engine.config.appToken, tableId: engine.config.tableIds.leads }, 'retry-outbox-only', record.record_id));
+  client.sendError = numericRejection();
+  await engine.processPendingEvents({ includeRetries: true });
+  const task = engine.all('v2_outbox').find(item => item.recordId === record.record_id);
+  assert.equal(task.attempts, 1);
+  assert.equal(engine.nextTargetRetryAt(), task.nextAttemptAt);
+  client.sendError = null;
+  client.listRecords = async () => assert.fail('targeted retry must not list the lead table');
+  now = task.nextAttemptAt;
+  await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(engine.get('v2_outbox', task.id).state, 'sent');
+  assert.equal(mirror.syncCalls, 0);
+  assert.deepEqual(client.sent.map(item => item.idempotencyKey), [task.id, task.id]);
+  assert.equal(engine.nextTargetRetryAt(), null);
+});
+
+test('a delivery retry that discovers a deleted source still requests immediate sales copy cleanup', async t => {
+  let now = masterEditTime;
+  const { engine, client, mirror } = await fixture(t, { now: () => now });
+  const record = lead('TargetedDeletedSource'); client.add(record);
+  const event = targetEvent({ appToken: engine.config.appToken, tableId: engine.config.tableIds.leads }, 'retry-discovers-deletion', record.record_id);
+  engine.acceptEvent(event);
+  client.sendError = numericRejection();
+  await engine.processPendingEvents({ includeRetries: true });
+  await engine.scan({ apply: true });
+  assert.equal(engine.get('v2_inbox', event.id).state, 'done');
+  const task = engine.all('v2_outbox').find(item => item.recordId === record.record_id);
+  now = task.nextAttemptAt;
+  client.records.delete(record.record_id);
+  await engine.processPendingEvents({ includeRetries: true });
+  assert.equal(engine.get('v2_outbox', task.id).state, 'cancelled');
+  assert.equal(engine.fullRetryTimes().urgent, now);
+  assert.equal(client.sent.length, 1);
+  await engine.scan({ apply: true });
+  assert.equal(engine.fullRetryTimes().urgent, null);
+  assert.equal(mirror.syncCalls, 2);
 });
 
 test('confirmed mirror recovery releases only unsent first attempts before their thirty-second wait', async t => {

@@ -98,6 +98,7 @@ export class StaffRoster {
     this.config = config; this.staff = config.staffManagement; this.db = db; this.client = client; this.provisioner = provisioner; this.now = now;
     this.assertLiveConfig = assertLiveConfig;
     this.healthy = false; this.errors = []; this.counts = {}; this.retryAt = null; this.busy = false;
+    this.operatorViewUrls = null;
     db.exec('CREATE TABLE IF NOT EXISTS v2_staff_roster_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS v2_staff_registry(id TEXT PRIMARY KEY,data TEXT NOT NULL);');
     const coreFields = Object.fromEntries(Object.entries(this.staff.fields).filter(([key]) => !OPTIONAL_FIELDS.has(key)));
     const binding = hash([config.appId, config.appToken, config.tableIds.leads, this.staff.appToken, this.staff.tableId, coreFields]);
@@ -217,6 +218,8 @@ export class StaffRoster {
   async recordOperatorViewUrls(readyUrls, { shouldStop = () => false } = {}) {
     const result = { updated: 0, skipped: 0, errors: [] };
     if (!Array.isArray(readyUrls)) fail('STAFF_OPERATOR_URLS_INVALID');
+    const observedUrls = this.operatorViewUrls;
+    this.operatorViewUrls = null;
     if (!this.config.enabled || !this.config.notification?.enabled || !this.staff.operatorViews?.enabled || !this.staff.fields.operatorViewUrl) return result;
     for (const item of readyUrls) {
       if (stop(shouldStop)) break;
@@ -226,6 +229,8 @@ export class StaffRoster {
         if (url.protocol !== 'https:' || !url.hostname.endsWith('.feishu.cn') || url.username || url.password || url.hash || !/^\/base\/[A-Za-z0-9]{10,}\/?$/.test(url.pathname)) fail('STAFF_OPERATOR_URL_INVALID');
         const candidate = this.operatorCandidates().find(employee => employee.recordId === item.recordId && employee.openId === item.openId);
         if (!candidate) { result.skipped++; continue; }
+        // The current full roster already supplied the URL. Changes still need fresh reads.
+        if (observedUrls?.get(candidate.recordId) === url.href) { result.skipped++; continue; }
         const current = await this.readCurrent(candidate.recordId);
         if (!current || current.openId !== candidate.openId || current.role !== 'operator' || !current.effectiveEnabled || current.version !== candidate.version) { result.skipped++; continue; }
         const changed = await this.writeSystem(current, { operatorViewUrl: url.href }, shouldStop);
@@ -261,6 +266,7 @@ export class StaffRoster {
   }
   async refresh({ apply = false, shouldStop = () => false } = {}) {
     this.healthy = false; this.errors = []; this.retryAt = null;
+    this.operatorViewUrls = null;
     if (this.busy) { this.errors = ['STAFF_REFRESH_BUSY']; return { ok: false, errors: this.errors.map(code => ({ code })) }; }
     this.busy = true;
     try {
@@ -348,6 +354,10 @@ export class StaffRoster {
       counts.retired = this.registry().filter(entry => entry.retired).length;
       this.counts = counts; this.healthy = true; this.errors = [...new Set(this.errors)];
       this.setMeta('last_refresh', { at: this.stamp(), counts, healthy: true });
+      if (apply && before.operatorViewUrl) {
+        this.operatorViewUrls = new Map(snapshot.filter(employee => employee.role === 'operator').map(({ recordId }) =>
+          [recordId, text(cell(recordsById.get(recordId), before.operatorViewUrl))]));
+      }
       return { ok: this.errors.length === 0, errors: this.errors.map(code => ({ code })), ...(this.retryAt !== null ? { nextRetryAt: this.retryAt } : {}) };
     } catch (error) {
       const code = safe(error); this.healthy = false; this.errors = [code]; this.retryAt = this.now() + 60_000;

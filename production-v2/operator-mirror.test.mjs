@@ -73,8 +73,14 @@ class OfflineAdmin {
       this.bases.get(token).members.push({ memberType: 'openid', openId, perm });
     }, beforeMutation);
   }
-  async getSharing(token) { return clone(this.bases.get(token).sharing); }
-  async listMembers(token) { return clone(this.bases.get(token).members); }
+  async getSharing(token) {
+    this.calls.push({ method: 'GET', token, kind: 'permissions' });
+    return clone(this.bases.get(token).sharing);
+  }
+  async listMembers(token) {
+    this.calls.push({ method: 'GET', token, kind: 'members' });
+    return clone(this.bases.get(token).members);
+  }
   async api(route, request = {}) {
     const match = /^\/open-apis\/bitable\/v1\/apps\/([^/]+)\/tables\/([^/]+)\/(fields|records)(?:\/([^/]+))?$/.exec(route);
     assert.ok(match, 'Only the exact fake operator table endpoints are supported');
@@ -358,9 +364,31 @@ test('silently backfills historical intake only into the correct independent rea
   }
   assert.equal(f.client.calls.some(call => ['subscribe', 'message', 'transfer_owner'].includes(call.method)), false);
   const writes = f.client.calls.filter(call => ['POST', 'PUT', 'DELETE'].includes(call.method)).length;
+  const beforeQuiet = f.client.calls.length;
   const quiet = await f.mirror.sync(f.views(), { operators: [operatorA, operatorB] });
   assert.equal(quiet.unchanged, 2);
   assert.equal(f.client.calls.filter(call => ['POST', 'PUT', 'DELETE'].includes(call.method)).length, writes);
+  const reads = f.client.calls.slice(beforeQuiet);
+  assert.equal(reads.length, 8);
+  for (const kind of ['permissions', 'members', 'fields', 'records']) {
+    assert.equal(reads.filter(call => call.method === 'GET' && call.kind === kind).length, 2);
+  }
+});
+
+test('a full scan rechecks the operator ACL before writing even after a clean snapshot audit', async t => {
+  const f = fixture(t);
+  const source = lead(1);
+  f.sources.set(source.id, source);
+  await f.mirror.sync(f.views(), { operators: [operatorA] });
+  f.client.calls.length = 0;
+  source.wxStatus = '通过';
+  f.client.hook = (kind, { base, id }) => {
+    if (kind === 'GET:records' && !id) base.members.push({ memberType: 'openid', openId: 'ou_offline_other_reader', perm: 'view' });
+  };
+  const result = await f.mirror.sync(f.views(), { operators: [operatorA] });
+  assert.equal(result.reviews, 1);
+  assert.ok(f.mirror.all('reviews').some(review => review.code === 'OPERATOR_UNKNOWN_COLLABORATOR'));
+  assert.equal(f.client.calls.filter(call => call.method === 'PUT').length, 0);
 });
 
 test('old operator copy is removed before a reassigned lead is copied to the new operator', async t => {

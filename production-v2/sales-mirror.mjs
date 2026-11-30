@@ -147,6 +147,17 @@ export class SalesMirror {
     for (const key of COPY_FIELDS) if (resolved[key] && (key === 'salesName' || this.config.fields?.leads?.[key])) result[key] = key === 'salesName' ? member.displayName : view[key] ?? (resolved[key].type === 2 ? null : '');
     return result;
   }
+  needsReconciliationForView(view, { detailsChanged = false } = {}) {
+    const current = this.latest(view.id);
+    if (!view.owner) return Boolean(current);
+    const member = this.config.members.find(candidate => candidate.openId === view.owner && candidate.target);
+    if (!member || current?.state !== 'active' || !current.targetRecordId || current.owner !== view.owner ||
+        current.memberId !== member.id || fingerprint(current.target) !== fingerprint(member.target) || current.pendingFeedback) return true;
+    if (this.detailEnabled && (current.detailJob?.pending || detailsChanged)) return true;
+    // Only a scheduling hint based on a confirmed mapping. All actual writes still re-read both tables.
+    return COPY_FIELDS.some(key => member.target.fields[key] && (key === 'salesName' || this.config.fields?.leads?.[key]) &&
+      !equal(current.baseValues?.[key] ?? '', (key === 'salesName' ? member.displayName : view[key]) ?? ''));
+  }
   saveDetailJob(id, changes) {
     const stored = this.db.prepare('SELECT data FROM v2_mirrors WHERE id=?').get(id);
     if (!stored) return null;
@@ -604,12 +615,14 @@ export class SalesMirror {
         } finally { clearTimeout(timer); controller.abort(); }
       }
       const statusSources = [];
+      const mutationsBefore = this.sourceMutationCount;
       try { await this.reconcile(row, member, shouldStop, statusSources, { verifyChild: true }); }
       catch (error) {
         if (['MIRROR_OWNERSHIP_CHANGED', 'MIRROR_FEEDBACK_SUPERSEDED', 'MIRROR_TARGET_MISSING_REVIEW_REQUIRED'].includes(safeCode(error))) return { statusSources: [], needsReconciliation: true };
         throw error;
       }
-      return { statusSources };
+      const sourceWrites = this.sourceMutationCount - mutationsBefore;
+      return { statusSources, ...(sourceWrites > 0 ? { sourceWrites } : {}) };
     });
   }
   sync({ shouldStop = () => false, sourceViews, deferDetails = false, allowDetailsStaging = true } = {}) {

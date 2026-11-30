@@ -1,1 +1,1 @@
-export const WORKFLOW_RELEASE = '2.3.6';
+export const WORKFLOW_RELEASE = '2.3.7';
