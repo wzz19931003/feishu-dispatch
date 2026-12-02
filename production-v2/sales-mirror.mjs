@@ -685,6 +685,28 @@ export class SalesMirror {
     fail('MIRROR_OWNERSHIP_UNSTABLE');
   }
   ensure(view, options = {}) { return this.exclusive(() => this.ensureInternal(view, options)); }
+  async unchangedFeedback(row, member, shouldStop) {
+    // A read-only echo may finish early. Pending receipts, retries and reviews must
+    // still use reconciliation, which owns their confirmation and recovery.
+    if (row.pendingFeedback || row.statusWritebackIntent || row.feedbackBlocked || row.feedbackAttempts ||
+        row.feedbackNextAttemptAt || row.errorCode || this.db.prepare("SELECT 1 FROM v2_mirror_reviews WHERE json_extract(data,'$.mirrorId')=? AND json_extract(data,'$.state')='open' LIMIT 1").get(row.id)) return null;
+    const client = this.clientFactory(row.target.appToken), resolved = await resolveFields(client, member.target);
+    for (const key of ['wx', 'needs', ...this.feedback]) if (!resolved[key]) fail('MIRROR_TARGET_FIELDS_INCOMPLETE');
+    const record = await this.targetRecord(row);
+    if (!record) return null;
+    const target = recordView(record, resolved);
+    const keys = COPY_FIELDS.filter(key => resolved[key] && (key === 'salesName' || this.config.fields?.leads?.[key]));
+    if (keys.some(key => !Object.hasOwn(row.baseValues || {}, key) || !equal(target[key], row.baseValues[key]))) return null;
+    // Preserve discovery of source deletion/reassignment even when the child did
+    // not change. No ACL or write gate is bypassed: this branch performs no write.
+    const fresh = await this.source(row.sourceId);
+    if (fingerprint(await resolveFields(client, member.target)) !== fingerprint(resolved)) return null;
+    this.checkWrite(shouldStop);
+    if (!fresh || fresh.owner !== row.owner) return { statusSources: [], needsReconciliation: true };
+    const values = this.values(fresh, resolved, member);
+    if (keys.some(key => !equal(values[key], row.baseValues[key]))) return null;
+    return { statusSources: [] };
+  }
   feedbackForRecord({ appToken, tableId, targetRecordId, shouldStop = () => false } = {}) {
     return this.exclusive(async () => {
       this.checkWrite(shouldStop);
@@ -696,6 +718,8 @@ export class SalesMirror {
       let member;
       try { member = this.member(row.owner); } catch { return { statusSources: [], needsReconciliation: true }; }
       if (member.id !== row.memberId || fingerprint(member.target) !== fingerprint(row.target)) return { statusSources: [], needsReconciliation: true };
+      const unchanged = await this.unchangedFeedback(row, member, shouldStop);
+      if (unchanged) return unchanged;
       if (typeof this.auditDetailsTarget === 'function') {
         const controller = new AbortController(), timer = setTimeout(() => controller.abort(), this.detailBudgetMs);
         try {

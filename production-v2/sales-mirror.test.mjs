@@ -98,6 +98,101 @@ function fixture({ feedbackFields = ['wxStatus'], filename = ':memory:', detailC
 const owner = (f, value) => { f.source.records.get('recSource1').fields.Owner = value ? [{ id: value }] : []; };
 const createCount = f => f.log.filter(entry => entry.op === 'create').length;
 
+test('unchanged personal feedback uses six fresh reads and leaves mapping, receipts and ACL state untouched', async () => {
+  const f = fixture();
+  try {
+    const { targetRecordId } = await f.mirror.ensure({ id: 'recSource1' });
+    const before = f.db.prepare('SELECT data FROM v2_mirrors').all();
+    for (const client of [f.source, f.salesA, f.salesB]) client.metrics = { schema: 0, list: 0, read: 0 };
+    f.log.length = 0;
+    f.hooks.auditDetailsTarget = () => { throw new Error('a read-only echo must not claim or need a new ACL approval'); };
+    const result = await f.mirror.feedbackForRecord({ appToken: f.salesA.base, tableId: f.salesA.table, targetRecordId });
+    assert.deepEqual(result, { statusSources: [] });
+    assert.equal(f.source.metrics.schema, 2); assert.equal(f.source.metrics.read, 1);
+    assert.equal(f.salesA.metrics.schema, 2); assert.equal(f.salesA.metrics.read, 1);
+    assert.equal(f.source.metrics.list + f.salesA.metrics.list + f.salesB.metrics.list, 0);
+    assert.equal(f.log.length, 0); assert.deepEqual(f.db.prepare('SELECT data FROM v2_mirrors').all(), before);
+    assert.equal(f.mirror.statusWriteback('recSource1'), null);
+  } finally { f.close(); }
+});
+
+test('unchanged child feedback still discovers stale owner, cleared owner and deleted source without any write', async () => {
+  for (const cause of ['transfer', 'clear', 'delete']) {
+    const f = fixture();
+    try {
+      const { targetRecordId } = await f.mirror.ensure({ id: 'recSource1' }); f.log.length = 0;
+      if (cause === 'transfer') owner(f, 'ou_fixture_sales_b');
+      if (cause === 'clear') owner(f, '');
+      if (cause === 'delete') f.source.records.delete('recSource1');
+      const result = await f.mirror.feedbackForRecord({ appToken: f.salesA.base, tableId: f.salesA.table, targetRecordId });
+      assert.deepEqual(result, { statusSources: [], needsReconciliation: true }, cause);
+      assert.equal(f.log.length, 0, cause); assert.equal(f.salesA.records.size, 1, cause); assert.equal(f.salesB.records.size, 0, cause);
+    } finally { f.close(); }
+  }
+});
+
+test('actual child changes and source changes retain the original ACL gate before any mutation', async () => {
+  for (const cause of ['child_status', 'child_readonly', 'source']) {
+    const f = fixture();
+    try {
+      const { targetRecordId } = await f.mirror.ensure({ id: 'recSource1' }); f.log.length = 0;
+      if (cause === 'child_status') f.salesA.records.get(targetRecordId).fields['Wechat status'] = '未通过';
+      if (cause === 'child_readonly') f.salesA.records.get(targetRecordId).fields.Needs = 'different-fixture';
+      if (cause === 'source') f.source.records.get('recSource1').fields.Needs = 'new-source-fixture';
+      let audits = 0; f.hooks.auditDetailsTarget = () => { audits++; return false; };
+      await assert.rejects(f.mirror.feedbackForRecord({ appToken: f.salesA.base, tableId: f.salesA.table, targetRecordId }), { code: 'MIRROR_TARGET_ACCESS_UNVERIFIED' });
+      assert.equal(audits, 1, cause); assert.equal(f.log.length, 0, cause); assert.equal(f.mirror.statusWriteback('recSource1'), null, cause);
+    } finally { f.close(); }
+  }
+});
+
+test('pending feedback, unknown status intent, blocked retries and open reviews cannot take the unchanged exit', async () => {
+  for (const reason of ['pending', 'intent', 'blocked', 'retry', 'review']) {
+    const f = fixture();
+    try {
+      const { targetRecordId } = await f.mirror.ensure({ id: 'recSource1' });
+      const row = f.mirror.latest('recSource1');
+      const changes = reason === 'pending' ? { pendingFeedback: { wxStatus: '未通过' } }
+        : reason === 'intent' ? { statusWritebackIntent: { id: 'offline-pending-origin', from: '未添加', to: '未通过' } }
+        : reason === 'blocked' ? { feedbackBlocked: true }
+        : reason === 'retry' ? { feedbackAttempts: 1, feedbackNextAttemptAt: Date.now() + 1000 } : {};
+      f.mirror.put({ ...row, ...changes });
+      if (reason === 'review') f.mirror.review('MIRROR_FEEDBACK_CONFLICT', row.sourceId, row.id);
+      let audits = 0; f.hooks.auditDetailsTarget = () => { audits++; return false; };
+      await assert.rejects(f.mirror.feedbackForRecord({ appToken: f.salesA.base, tableId: f.salesA.table, targetRecordId }), { code: 'MIRROR_TARGET_ACCESS_UNVERIFIED' });
+      assert.equal(audits, 1, reason);
+      assert.deepEqual(f.mirror.latest('recSource1').statusWritebackIntent, changes.statusWritebackIntent, reason);
+    } finally { f.close(); }
+  }
+});
+
+test('a target rename and old-name reuse during the fast read cannot swallow a real status edit', async () => {
+  const f = fixture();
+  try {
+    const { targetRecordId } = await f.mirror.ensure({ id: 'recSource1' });
+    let renamed = false;
+    f.hooks.beforeSource = () => {
+      if (renamed) return; renamed = true;
+      renameAndReuse(f.salesA, 'wxStatus', 'Renamed Echo Status');
+      f.salesA.records.get(targetRecordId).fields['Renamed Echo Status'] = '未通过';
+    };
+    const result = await f.mirror.feedbackForRecord({ appToken: f.salesA.base, tableId: f.salesA.table, targetRecordId });
+    assert.equal(result.statusSources.length, 1); assert.equal(result.sourceWrites, 1);
+    assert.equal(f.source.records.get('recSource1').fields['Wechat status'], '未通过');
+    assert.equal(f.salesA.records.get(targetRecordId).fields['Wechat status'], 'unrelated-column-sentinel');
+  } finally { f.close(); }
+});
+
+test('a stop discovered during unchanged feedback remains effective before the read-only exit', async () => {
+  const f = fixture();
+  try {
+    const { targetRecordId } = await f.mirror.ensure({ id: 'recSource1' });
+    let stop = false; f.hooks.beforeSource = () => { stop = true; }; f.log.length = 0;
+    await assert.rejects(f.mirror.feedbackForRecord({ appToken: f.salesA.base, tableId: f.salesA.table, targetRecordId, shouldStop: () => stop }), { code: 'MIRROR_STOP_REQUESTED' });
+    assert.equal(f.log.length, 0);
+  } finally { f.close(); }
+});
+
 async function recentCopies(f, count, tick) {
   const source = clone(f.source.records.get('recSource1'));
   const rows = [];

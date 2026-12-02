@@ -270,7 +270,7 @@ test('a previously-ready salesperson who stops new work still passes the histori
   assert.equal(await engine.mirror.audit(member, () => false, new AbortController().signal), false);
 });
 
-test('a pending WebSocket handshake cannot delay core work or disconnected thirty-second retries', async t => {
+test('a pending WebSocket handshake cannot delay core work or its two-minute error retry', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-async-websocket-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
@@ -294,11 +294,11 @@ test('a pending WebSocket handshake cannot delay core work or disconnected thirt
   const running = run({ enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 600 },
     { root, host: 'OFFLINE-FIXTURE', client: {}, Events: FakeEvents, makeEngine: async () => engine });
   running.finally(() => { completed = true; }).catch(() => {});
-  for (let tick = 0; tick < 35 && !completed; tick++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  for (let tick = 0; tick < 125 && !completed; tick++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
   if (!completed) { requestStop(root); t.mock.timers.tick(1000); }
   await running;
   assert.equal(starts, 1); assert.equal(scans.length, 2);
-  assert(scans[1] - scans[0] <= 30_000);
+  assert.equal(scans[1] - scans[0], 120_000);
 });
 
 test('a master event arriving in mirror work yields to targeted notices without a polling sleep', async t => {
@@ -357,7 +357,7 @@ test('connected runtime recovers a missed new-lead event without waiting for the
   };
   const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
   running.finally(() => { finished = true; }).catch(() => {});
-  for (let i = 0; i < 30 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  for (let i = 0; i < RECENT_LEAD_CHECK_MS / 1000 + 5 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
   if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
   await running;
   assert.equal(probes, 1);
@@ -401,12 +401,69 @@ for (const scenario of ['no_lead_date', 'blocked_lead_probe']) test(`recent sale
   };
   const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
   running.finally(() => { finished = true; }).catch(() => {});
-  for (let i = 0; i < 30 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  for (let i = 0; i < RECENT_LEAD_CHECK_MS / 1000 + 5 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
   if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
   await running;
   assert(handled >= RECENT_LEAD_CHECK_MS && handled <= RECENT_LEAD_CHECK_MS + 1000);
   assert.equal(leadCalls, scenario === 'blocked_lead_probe' ? 1 : 0);
   assert.equal(leadAborted, scenario === 'blocked_lead_probe');
+});
+
+test('disconnected polling checks new leads every 25 seconds without scanning all tables more than every three minutes', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-disconnected-budget-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: started });
+  const config = { ...workflowConfig(), enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 30 };
+  config.fields.leads.leadDate = { fieldId: 'fldRecentLeadDate123', types: [5] };
+  const scans = [], probes = [];
+  let finished = false;
+  class ReconnectingEvents { status() { return { state: 'reconnecting' }; } async stop() {} }
+  const engine = {
+    config, status: () => ({ initialized: true }),
+    async scan() {
+      scans.push(Date.now() - started);
+      if (scans.length === 2) requestStop(root);
+      return { ok: true };
+    },
+    async discoverRecentLeads() { probes.push(Date.now() - started); return 0; },
+    async close() {},
+  };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: ReconnectingEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 185 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.deepEqual(scans, [0, 180_000]);
+  assert.deepEqual(probes, [25_000, 50_000, 75_000, 100_000, 125_000, 150_000, 175_000]);
+});
+
+test('a failed full scan backs off even when disconnected and ordinary reconciliation is due', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-scan-backoff-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: started });
+  let finished = false;
+  const scans = [];
+  class ReconnectingEvents { status() { return { state: 'reconnecting' }; } async stop() {} }
+  const engine = {
+    status: () => ({ initialized: true }), fullRetryTimes: () => ({ reconciliation: Date.now() }),
+    async scan() {
+      scans.push(Date.now() - started);
+      if (scans.length === 3) requestStop(root);
+      return { ok: false, errors: [{ code: 'NETWORK_OR_TIMEOUT' }] };
+    },
+    async close() {},
+  };
+  const config = { enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 30 };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: ReconnectingEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 365 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.deepEqual(scans, [0, 120_000, 360_000]);
 });
 
 for (const traffic of ['repeated', 'sixty_seconds']) test(`a full pass yields to ${traffic} master traffic and resumes when it settles`, async t => {
@@ -447,27 +504,27 @@ for (const traffic of ['repeated', 'sixty_seconds']) test(`a full pass yields to
   assert.equal(scans, preemptions + 1);
 });
 
-test('a durable timed retry interrupts full work and is processed without a new event', async t => {
+test('timed retries run without new events and yield after two interrupted full passes', async t => {
   const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-timed-retry-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
-  const started = Date.now(), due = started + 3000;
+  const started = Date.now();
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: started });
-  let retryHandled = false, scans = 0, finished = false;
+  let due = started + 3000, scans = 0, finished = false;
   const order = [];
   class QuietEvents { status() { return { state: 'connected' }; } async stop() {} }
   const engine = {
-    status: () => ({ initialized: true }), nextTargetRetryAt() { return retryHandled ? null : due; },
+    status: () => ({ initialized: true }), nextTargetRetryAt() { return due; },
     async processPendingEvents() {
-      if (Date.now() < due || retryHandled) return;
-      retryHandled = true;
+      if (Date.now() < due) return;
+      due = Date.now() + 3000;
       order.push('retry processed');
     },
     async scan({ shouldStop }) {
       scans++;
-      if (scans === 1) {
-        assert.equal(shouldStop(), false);
-        t.mock.timers.tick(3000);
+      assert.equal(shouldStop(), false);
+      t.mock.timers.tick(3000);
+      if (scans <= 2) {
         assert.equal(shouldStop(), true);
         order.push('scan yielded');
         return { ok: true, stopped: true };
@@ -488,7 +545,42 @@ test('a durable timed retry interrupts full work and is processed without a new 
   }
   if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
   await running;
-  assert.deepEqual(order, ['scan yielded', 'retry processed', 'scan resumed']);
+  assert.deepEqual(order, ['scan yielded', 'retry processed', 'scan yielded', 'retry processed', 'scan resumed']);
+});
+
+test('a newly confirmed reassignment can remove stale access during unrelated scan backoff', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'shiyeji-v2-urgent-backoff-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(path.join(root, 'config.workflow.local.json'), '{}');
+  const started = Date.now(), due = started + 3000;
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: started });
+  let urgentAt, finished = false;
+  const scans = [];
+  class QuietEvents { status() { return { state: 'connected' }; } async stop() {} }
+  const engine = {
+    status: () => ({ initialized: true }),
+    nextTargetRetryAt: () => urgentAt ? null : due,
+    fullRetryTimes: () => ({ urgent: urgentAt }),
+    async processPendingEvents() {
+      if (Date.now() < due || urgentAt) return;
+      urgentAt = Date.now();
+      return { urgentReconciliation: true };
+    },
+    async scan() {
+      scans.push(Date.now() - started);
+      if (scans.length === 1) return { ok: false, errors: [{ code: 'NETWORK_OR_TIMEOUT' }] };
+      requestStop(root);
+      return { ok: true };
+    },
+    async close() {},
+  };
+  const config = { enabled: true, notification: { enabled: true }, allowedHost: 'OFFLINE-FIXTURE', pollSeconds: 600 };
+  const running = run(config, { root, host: 'OFFLINE-FIXTURE', client: {}, Events: QuietEvents, makeEngine: async () => engine });
+  running.finally(() => { finished = true; }).catch(() => {});
+  for (let i = 0; i < 10 && !finished; i++) { await new Promise(resolve => setImmediate(resolve)); t.mock.timers.tick(1000); }
+  if (!finished) { requestStop(root); t.mock.timers.tick(1000); }
+  await running;
+  assert.deepEqual(scans, [0, 3000]);
 });
 
 test('urgent reconciliation bypasses the ordinary five-minute sweep interval', async t => {

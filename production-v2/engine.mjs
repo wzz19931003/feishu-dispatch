@@ -17,6 +17,7 @@ const safeCode = error => /^[A-Z0-9_]{1,80}$/.test(String(error?.code || '')) ? 
 const stopped = callback => { try { return Boolean(callback?.()); } catch { return true; } };
 const pending = item => ['pending', 'waiting_details', 'waiting_member', 'waiting_operator', 'waiting_mirror'].includes(item.state);
 const EVENT_BATCH_SIZE = 10;
+const EVENT_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 900_000];
 const RECENT_LEAD_SCHEMA_TTL_MS = 5 * 60_000;
 const FRESH_EVENT_MS = 10 * 60_000;
 const SOURCE_APPEARANCE_GRACE_MS = 2 * 60_000;
@@ -537,22 +538,33 @@ export class WorkflowEngine {
       Object.assign(target, operatorResult);
       if (results.has(id) && !eventIds.has(id) && (operatorResult.needsOperator || operatorResult.failed)) this.setMeta('mirror_rescan_needed', true);
     }
-    this.settleRecordEvents(masterEvents, results);
-    this.settleRecordEvents(salesEvents, salesResults);
-    return { processed: [...results.values(), ...salesResults.values()].filter(result => !result.failed).length, errors, stopped: stopped(shouldStop) };
+    this.settleRecordEvents(masterEvents, results, now);
+    this.settleRecordEvents(salesEvents, salesResults, now);
+    return { processed: [...results.values(), ...salesResults.values()].filter(result => !result.failed).length, errors, stopped: stopped(shouldStop),
+      urgentReconciliation: [...results.values()].some(result => result.urgentReconciliation === true) };
   }
-  settleRecordEvents(events, results) {
+  settleRecordEvents(events, results, selectedAt) {
     for (const event of events) {
       const processedRecordIds = [...(event.processedRecordIds || [])], retryAtByRecord = { ...event.retryAtByRecord };
+      const retryAttemptsByRecord = { ...event.retryAttemptsByRecord };
       let changed = false, requiresReconciliation = event.requiresReconciliation === true, requiresOperatorReconciliation = event.requiresOperatorReconciliation === true;
       let urgentReconciliation = event.urgentReconciliation === true;
       for (const id of event.recordIds) {
-        if (processedRecordIds.includes(id)) continue;
+        // A new event for the same record can be processed while this one still backs off.
+        if (processedRecordIds.includes(id) || retryAtByRecord[id] > selectedAt) continue;
         const result = results.get(salesEvent(event) ? salesEventKey(event, id) : id);
         if (!result) continue;
         changed = true;
-        if (result.failed) { retryAtByRecord[id] = this.now() + 30_000; continue; }
-        processedRecordIds.push(id); delete retryAtByRecord[id];
+        if (result.failed) {
+          const previous = retryAttemptsByRecord[id] ?? (retryAtByRecord[id] ? 1 : 0);
+          const attempts = Math.min(previous + 1, EVENT_RETRY_DELAYS_MS.length);
+          retryAttemptsByRecord[id] = attempts;
+          retryAtByRecord[id] = this.now() + EVENT_RETRY_DELAYS_MS[attempts - 1];
+          continue;
+        }
+        processedRecordIds.push(id);
+        delete retryAtByRecord[id];
+        delete retryAttemptsByRecord[id];
         requiresReconciliation ||= result.needsSales === true;
         requiresOperatorReconciliation ||= result.needsOperator === true;
         urgentReconciliation ||= result.urgentReconciliation === true;
@@ -560,7 +572,7 @@ export class WorkflowEngine {
       if (!changed) continue;
       const done = event.recordIds.every(id => processedRecordIds.includes(id));
       const settled = done && !requiresReconciliation && !requiresOperatorReconciliation;
-      this.put(eventTable(event), { ...event, processedRecordIds, retryAtByRecord, requiresReconciliation, requiresOperatorReconciliation, urgentReconciliation,
+      this.put(eventTable(event), { ...event, processedRecordIds, retryAtByRecord, retryAttemptsByRecord, requiresReconciliation, requiresOperatorReconciliation, urgentReconciliation,
         state: settled ? 'done' : 'pending', ...(settled ? { processedAt: this.stamp() } : {}) });
     }
   }

@@ -18,11 +18,15 @@ import { orderReadinessReport } from './order-feishu-audit.mjs';
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 export const MAX_SALES_DETAIL_DEFERRAL_MS = 30_000;
-const EVENT_FALLBACK_POLL_SECONDS = 30;
-export const RECENT_LEAD_CHECK_MS = 25_000;
+const EVENT_FALLBACK_POLL_SECONDS = 180;
+export const RECENT_LEAD_CHECK_MS = 60_000;
+const DISCONNECTED_PROBE_MS = 25_000;
+const PROBE_TIMER_MS = 5_000;
 const FULL_RECONCILIATION_INTERVAL_MS = 300_000;
 const FULL_RETRY_INTERVAL_MS = 30_000;
 const FULL_RESUME_DELAY_MS = 1000;
+const MAX_TIMED_RETRY_PREEMPTIONS = 2;
+const MAX_READ_BACKOFF_MS = 15 * 60_000;
 export function readConfig(root = ROOT) {
   const filename = path.join(root, 'config.workflow.local.json');
   if (!existsSync(filename)) fail('WORKFLOW_CONFIG_MISSING');
@@ -45,6 +49,9 @@ export function nextScanTime({now=Date.now(),pollSeconds=600,hasError=false,next
   const regular=now+(hasError?Math.min(60,pollSeconds):pollSeconds)*1000;
   if(hasError)return regular;
   return Math.min(regular,Number.isSafeInteger(nextRetryAt)&&nextRetryAt>0?Math.max(now+1000,nextRetryAt):Infinity);
+}
+function readBackoffMs(errorCode, failures) {
+  return errorCode === '99991403' ? MAX_READ_BACKOFF_MS : Math.min(MAX_READ_BACKOFF_MS, 120_000 * 2 ** Math.min(failures - 1, 3));
 }
 function safeStatus(engine) {
   const value = engine?.status?.() || {};
@@ -193,6 +200,7 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
   let engine, events, timer, watcher, eventStart, stopping = false, phase = 'starting', dirty = true, nextScan = Date.now(), retryEventsAt = 0, lastErrorCode = '', eventErrorCode = '', masterEventGeneration = 0, priorityEventGeneration = 0;
   let detailController = null, detailsAvailable = false, detailsPendingSince = null, nextDetailsAt = 0, lastIdleTask = 'attachments';
   let lastFullAttemptAt = null, fullResumeAt = 0, nextTargetRunAt = 0, urgentRetryAt = 0, fullScanAttempt = null;
+  let fullFailures = 0, fullBackoffUntil = 0, timedRetryPreemptions = 0;
   let rosterChanged = false, configChanged = false, targetedErrorCode = '';
   let recentTimer;
   const recentLead = { method: 'discoverRecentLeads', checks: 0, discovered: 0, lastErrorCode: '' };
@@ -205,14 +213,21 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
   const shouldStop = () => { if (stopping) return true; try { if (stopRequested(lease)) stop(); } catch { stop(); } return stopping; };
   const targetDueAt = () => engine.nextTargetRetryAt?.() ?? Infinity;
   const targetReadyAt = () => Math.max(nextTargetRunAt, targetDueAt());
+  const fallbackMode = () => config.events === false || events?.status?.().state !== 'connected';
+  const deferFullRetry = (errorCode, now) => {
+    fullFailures++;
+    fullBackoffUntil = now + readBackoffMs(errorCode, fullFailures);
+    urgentRetryAt = fullBackoffUntil;
+  };
   const fullSchedule = () => {
     const { reconciliation, urgent } = engine.fullRetryTimes?.() ?? {};
     const last = lastFullAttemptAt ?? -Infinity;
     const ordinary = Math.min(nextScan, configChanged ? Date.now() : Infinity,
+      config.events !== false && fallbackMode() && lastFullAttemptAt !== null ? last + EVENT_FALLBACK_POLL_SECONDS * 1000 : Infinity,
       rosterChanged ? last + FULL_RETRY_INTERVAL_MS : Infinity,
       Number.isSafeInteger(reconciliation) ? Math.max(last + FULL_RECONCILIATION_INTERVAL_MS, reconciliation) : Infinity);
     const urgentAt = Math.max(urgentRetryAt, urgent ?? Infinity);
-    return { dueAt: Math.min(Math.max(fullResumeAt, ordinary), urgentAt), urgentAt };
+    return { dueAt: Math.min(Math.max(fullResumeAt, fullBackoffUntil, ordinary), urgentAt), urgentAt };
   };
   const snapshot = () => writeSnapshot(root, { kind: KIND, runnerVersion: 2, runnerRelease: WORKFLOW_RELEASE, ...lease.lock, checkedAt: new Date().toISOString(), phase,
     connection: { ...(events?.status?.() || { state: 'polling' }), ...(eventErrorCode ? { lastErrorCode: eventErrorCode } : {}) },
@@ -232,25 +247,35 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
     if (typeof engine.discoverRecentFeedback === 'function') probes.push(recentFeedback);
     if (typeof engine.discoverMissedLeads === 'function') probes.push(missedLead);
     if (probes.length) {
+      for (const probe of probes) probe.startedAt = Date.now();
       recentTimer = setInterval(() => {
         if (shouldStop()) return;
+        const now = Date.now();
         for (const probe of probes) {
-          if (probe.run) continue;
+          const interval = probe !== missedLead && fallbackMode() ? DISCONNECTED_PROBE_MS : RECENT_LEAD_CHECK_MS;
+          if (probe.run || now < Math.max(probe.startedAt + interval, probe.retryAt ?? 0)) continue;
+          probe.startedAt = now;
           probe.controller = new AbortController();
           const signal = AbortSignal.any([probe.controller.signal, AbortSignal.timeout(8000)]);
           probe.run = Promise.resolve().then(() => engine[probe.method](signal)).then(discovered => {
             probe.checks++;
             probe.lastErrorCode = '';
+            probe.failures = 0;
+            probe.retryAt = 0;
             if (!Number.isSafeInteger(discovered) || discovered <= 0 || stopping) return;
             probe.discovered += discovered;
             if (probe === recentLead) masterEventGeneration++;
             if (probe !== missedLead) priorityEventGeneration++;
             wake();
           }, error => {
-            if (!stopping) probe.lastErrorCode = safeCode(error);
+            if (!stopping) {
+              probe.lastErrorCode = safeCode(error);
+              probe.failures = (probe.failures ?? 0) + 1;
+              probe.retryAt = Date.now() + readBackoffMs(probe.lastErrorCode, probe.failures);
+            }
           }).finally(() => { probe.run = null; probe.controller = null; });
         }
-      }, RECENT_LEAD_CHECK_MS);
+      }, PROBE_TIMER_MS);
     }
     const configStamp=()=>{const value=statSync(path.join(root,'config.workflow.local.json'));return `${value.mtimeMs}/${value.size}`;};
     let previousConfigStamp=configStamp();
@@ -258,7 +283,6 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
     watcher = setInterval(()=>{
       shouldStop();
       if (config.events !== false && events.status().state !== 'connected') {
-        nextScan = Math.min(nextScan, Date.now() + EVENT_FALLBACK_POLL_SECONDS * 1000);
         detailController?.abort();
       }
       try{const current=configStamp();if(current!==previousConfigStamp){previousConfigStamp=current;configChanged=true;wake();}}catch{stop();}
@@ -290,6 +314,9 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
           const masterBeforeQuick = masterEventGeneration;
           const quick = await engine.processPendingEvents?.({ includeRetries: true, shouldStop, shouldDeferSales: () => masterEventGeneration !== masterBeforeQuick });
           targetedErrorCode = quick?.errors?.length ? safeCode(quick.errors[0]) : '';
+          // A newly confirmed reassignment gets a fresh chance to remove stale access.
+          // An exhausted monthly quota cannot be bypassed by another event.
+          if (quick?.urgentReconciliation && lastErrorCode !== '99991403') urgentRetryAt = 0;
           nextTargetRunAt = Date.now() + 1000;
         } catch (error) {
           targetedErrorCode = safeCode(error);
@@ -310,7 +337,8 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
           const scanGeneration = priorityEventGeneration;
           // Existing urgent reconciliation may proceed before an older retry. Any
           // newly accepted event or retry becoming due still takes the next safe turn.
-          const nextTimedTarget = targetDue > fullStartedAt || inTargetBackoff ? Math.max(nextTargetRunAt, targetDue) : Infinity;
+          const nextTimedTarget = timedRetryPreemptions < MAX_TIMED_RETRY_PREEMPTIONS && (targetDue > fullStartedAt || inTargetBackoff)
+            ? Math.max(nextTargetRunAt, targetDue) : Infinity;
           const result = await engine.scan({ apply: true,
             shouldStop: () => shouldStop() || priorityEventGeneration !== scanGeneration || Date.now() >= nextTimedTarget,
             deferSalesDetails: true });
@@ -318,12 +346,13 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
           fullScanAttempt = { ...fullScanAttempt, endedAt: new Date(endedAt).toISOString(),
             result: result?.stopped ? stopping ? 'stopped' : 'preempted' : result?.ok === false ? 'error' : 'completed' };
           if (result?.stopped && !shouldStop()) {
+            if (priorityEventGeneration === scanGeneration && endedAt >= nextTimedTarget) timedRetryPreemptions++;
             nextScan = Math.min(nextScan, dueFull);
             fullResumeAt = endedAt + FULL_RESUME_DELAY_MS;
             if (urgentAt <= fullStartedAt) urgentRetryAt = fullResumeAt;
           } else {
             fullResumeAt = 0; lastFullAttemptAt = endedAt;
-            urgentRetryAt = result?.ok === false ? endedAt + FULL_RETRY_INTERVAL_MS : 0;
+            timedRetryPreemptions = 0;
           }
           const detailState = engine.status();
           detailsAvailable = (detailState.salesDetailsReady ?? result?.salesDetailsReady) === true && typeof engine.syncDeferredSalesDetails === 'function';
@@ -334,17 +363,20 @@ export async function run(config, { root = ROOT, host = hostname(), client, Even
           lastErrorCode = result?.ok === false ? safeCode(result.errors?.[0]) : '';
           const retry = engine.fullRetryTimes ? null : result?.nextRetryAt ?? engine.status().nextRetryAt;
           const staffOnly=engine.status().staff?.healthy===true&&result?.errors?.length>0&&result.errors.every(error=>safeCode(error).startsWith('STAFF_'));
-          const pollSeconds = config.events !== false && events.status().state !== 'connected'
-            ? Math.min(config.pollSeconds || 600, EVENT_FALLBACK_POLL_SECONDS) : config.pollSeconds || 600;
-          if (!result?.stopped) nextScan = nextScanTime({pollSeconds,hasError:Boolean(lastErrorCode)&&!staffOnly,nextRetryAt:retry});
+          const pollSeconds = Math.max(config.pollSeconds || 600, FULL_RECONCILIATION_INTERVAL_MS / 1000);
+          if (!result?.stopped) {
+            if (lastErrorCode && !staffOnly) deferFullRetry(lastErrorCode, endedAt);
+            else { fullFailures = 0; fullBackoffUntil = 0; urgentRetryAt = result?.ok === false ? endedAt + FULL_RETRY_INTERVAL_MS : 0; }
+            nextScan = lastErrorCode && !staffOnly ? fullBackoffUntil : nextScanTime({ now: endedAt, pollSeconds, nextRetryAt: retry });
+          }
         } catch (error) {
           lastErrorCode = safeCode(error);
           fullResumeAt = 0; lastFullAttemptAt = Date.now();
+          timedRetryPreemptions = 0;
           fullScanAttempt = { ...fullScanAttempt, endedAt: new Date(lastFullAttemptAt).toISOString(), result: 'error' };
-          urgentRetryAt = lastFullAttemptAt + FULL_RETRY_INTERVAL_MS;
+          deferFullRetry(lastErrorCode, lastFullAttemptAt);
           detailsAvailable = engine.status().salesDetailsReady === true;
-          const disconnected = config.events !== false && events.status().state !== 'connected';
-          nextScan = Date.now() + (disconnected ? EVENT_FALLBACK_POLL_SECONDS * 1000 : 60000);
+          nextScan = fullBackoffUntil;
         }
         phase = lastErrorCode ? 'scan_error' : 'polling'; snapshot();
       }

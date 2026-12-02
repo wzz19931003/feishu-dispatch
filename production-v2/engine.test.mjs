@@ -440,6 +440,70 @@ test('a fresh lead outranks older failing event records, which still progress an
   assert(Object.values(queued.retryAtByRecord).every(at => at > now));
 });
 
+test('a sales event backs off across restart and midnight without delaying a new event for the same record', async t => {
+  let now = Date.parse('2026-12-02T23:59:50+08:00');
+  const folder = mkdtempSync(path.join(tmpdir(), 'workflow-sales-retry-'));
+  const dbPath = path.join(folder, 'workflow.sqlite');
+  const config = configuration(), client = new Client();
+  const salesTarget = config.members[0].target, targetRecordId = 'recFeedbackRetry123';
+  let calls = 0, readSucceeds = false, timeSpentReading = 0;
+  const attachMirror = engine => {
+    engine.mirror = new Mirror(engine);
+    engine.mirror.feedbackForRecord = async request => {
+      assert.equal(request.targetRecordId, targetRecordId);
+      calls++;
+      now += timeSpentReading;
+      if (!readSucceeds) throw Object.assign(new Error('offline sales read failed'), { code: 'NETWORK_OR_TIMEOUT' });
+      return {};
+    };
+  };
+  const engine = new WorkflowEngine({ config, client, dbPath, now: () => now });
+  let restarted;
+  t.after(async () => { await restarted?.close(); await engine.close(); rmSync(folder, { recursive: true, force: true }); });
+  attachMirror(engine);
+  await engine.initialize();
+  const original = targetEvent(salesTarget, 'sales-event-original', targetRecordId);
+  assert.equal(engine.acceptEvent(original), true);
+  await engine.processPendingEvents();
+  const [saved] = engine.all('v2_sales_inbox');
+  assert.equal(saved.retryAtByRecord[targetRecordId], now + 30_000);
+  assert.equal(saved.retryAttemptsByRecord[targetRecordId], 1);
+
+  await engine.close();
+  now = saved.retryAtByRecord[targetRecordId] - 1;
+  restarted = new WorkflowEngine({ config, client, dbPath, now: () => now });
+  attachMirror(restarted);
+  assert.equal(restarted.nextTargetRetryAt(), saved.retryAtByRecord[targetRecordId]);
+  assert.equal(restarted.acceptEvent(original), false);
+  await restarted.processPendingEvents();
+  assert.equal(calls, 1);
+  for (const delay of [60_000, 120_000, 240_000, 480_000, 900_000, 900_000]) {
+    now = restarted.nextTargetRetryAt();
+    await restarted.processPendingEvents();
+    assert.equal(restarted.nextTargetRetryAt(), now + delay);
+  }
+  assert.equal(calls, 7);
+
+  const oldEvent = restarted.get('v2_sales_inbox', saved.id);
+  now = oldEvent.retryAtByRecord[targetRecordId] - 1000;
+  readSucceeds = true;
+  timeSpentReading = 2000;
+  const fresh = targetEvent(salesTarget, 'sales-event-new-edit', targetRecordId);
+  assert.equal(restarted.acceptEvent(fresh), true);
+  assert.equal((await restarted.processPendingEvents()).processed, 1);
+  assert.equal(calls, 8);
+  assert.deepEqual(restarted.get('v2_sales_inbox', saved.id), oldEvent);
+  assert.equal(restarted.all('v2_sales_inbox').filter(event => event.state === 'done').length, 1);
+  await restarted.processPendingEvents();
+  assert.equal(calls, 9);
+  const settled = restarted.get('v2_sales_inbox', saved.id);
+  assert.equal(settled.state, 'done');
+  assert.deepEqual(settled.retryAtByRecord, {});
+  assert.deepEqual(settled.retryAttemptsByRecord, {});
+  assert.equal(restarted.nextTargetRetryAt(), null);
+  assert.equal(client.sent.length, 0);
+});
+
 test('an early creation event survives a missing initial read and a full pass before the row is visible', async t => {
   let now = masterEditTime;
   const { engine, client } = await fixture(t, { now: () => now });
